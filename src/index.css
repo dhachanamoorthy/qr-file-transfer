@@ -1,0 +1,164 @@
+@import 'antd/dist/reset.css';
+
+:root {
+  --bg-primary: #0b0f19;
+  --bg-card: rgba(17, 24, 39, 0.75);
+  --border-color: rgba(255, 255, 255, 0.1);
+  --text-main: #f8fafc;
+  --text-muted: #94a3b8;
+  --accent-blue: #1677ff;
+  --accent-cyan: #06b6d4;
+  --accent-emerald: #10b981;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  background: radial-gradient(circle at 50% 0%, #1e293b 0%, #0f172a 60%, #090d16 100%);
+  color: var(--text-main);
+  min-height: 100vh;
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Glassmorphism Card Styling */
+.glass-card {
+  background: rgba(15, 23, 42, 0.65) !important;
+  backdrop-filter: blur(16px) saturate(180%) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(180%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+  box-shadow: 0 12px 32px 0 rgba(0, 0, 0, 0.37) !important;
+  border-radius: 16px !important;
+}
+
+.glass-card-interactive {
+  transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1) !important;
+  cursor: pointer;
+}
+
+.glass-card-interactive:hover {
+  transform: translateY(-4px) scale(1.01);
+  border-color: rgba(22, 119, 255, 0.5) !important;
+  box-shadow: 0 20px 40px -15px rgba(22, 119, 255, 0.3) !important;
+}
+
+/* Custom Upload Dragger styling */
+.custom-dragger .ant-upload-drag {
+  background: rgba(15, 23, 42, 0.4) !important;
+  border: 2px dashed rgba(22, 119, 255, 0.4) !important;
+  border-radius: 16px !important;
+  transition: all 0.2s ease-in-out;
+}
+
+.custom-dragger .ant-upload-drag:hover {
+  border-color: #1677ff !important;
+  background: rgba(22, 119, 255, 0.05) !important;
+}
+
+/* QR Canvas Container */
+.qr-stage-container {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: #ffffff;
+  border-radius: 20px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  margin: 0 auto;
+  transition: all 0.3s ease;
+}
+
+/* Chunk Grid Matrix Container */
+.chunk-matrix-wrapper {
+  width: 100%;
+  height: 250px;
+  background: rgba(15, 23, 42, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 12px;
+  padding: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden; /* Strict no-scroll requirement */
+}
+
+/* Chunk Matrix Cell */
+.chunk-matrix-cell {
+  border-radius: 2px;
+  transition: background-color 0.15s ease-in-out, transform 0.15s ease-in-out;
+}
+
+.chunk-matrix-cell.pending {
+  background-color: #334155;
+}
+
+.chunk-matrix-cell.acquired {
+  background-color: #1677ff;
+  box-shadow: 0 0 6px rgba(22, 119, 255, 0.8);
+}
+
+/* Target Box Overlay for Scanner */
+.viewfinder-target-box {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 240px;
+  height: 240px;
+  border: 2px solid rgba(22, 119, 255, 0.8);
+  border-radius: 16px;
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.6);
+  pointer-events: none;
+}
+
+.viewfinder-corner {
+  position: absolute;
+  width: 20px;
+  height: 20px;
+  border-color: #06b6d4;
+  border-style: solid;
+}
+
+.corner-tl { top: -2px; left: -2px; border-width: 3px 0 0 3px; border-top-left-radius: 8px; }
+.corner-tr { top: -2px; right: -2px; border-width: 3px 3px 0 0; border-top-right-radius: 8px; }
+.corner-bl { bottom: -2px; left: -2px; border-width: 0 0 3px 3px; border-bottom-left-radius: 8px; }
+.corner-br { bottom: -2px; right: -2px; border-width: 0 3px 3px 0; border-bottom-right-radius: 8px; }
+
+/* Scanning Laser Line Animation */
+.laser-line {
+  position: absolute;
+  width: 100%;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, #06b6d4, #1677ff, #06b6d4, transparent);
+  box-shadow: 0 0 12px #06b6d4;
+  animation: laserScan 2s linear infinite;
+}
+
+@keyframes laserScan {
+  0% { top: 0%; opacity: 0; }
+  15% { opacity: 1; }
+  85% { opacity: 1; }
+  100% { top: 100%; opacity: 0; }
+}
+
+/* Pulsing Badge Animation */
+.pulse-badge {
+  animation: pulseGlow 2s infinite;
+}
+
+@keyframes pulseGlow {
+  0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.4); }
+  70% { box-shadow: 0 0 0 10px rgba(16, 185, 129, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+}
+
+/* Code typography */
+code, pre {
+  font-family: 'JetBrains Mono', monospace;
+}
