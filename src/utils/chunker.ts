@@ -1,7 +1,36 @@
-import { QRFramePayload } from '../types/transfer';
+import {
+  CompactDataFrame,
+  CompactMetaFrame,
+  CompactQRFrame,
+  ParsedPayload,
+  LegacyQRFramePayload
+} from '../types/transfer';
 
-/** Default byte size per QR frame (~500 bytes to keep low-density QR code) */
-export const CHUNK_SIZE_BYTES = 500;
+/** Default fallback byte size per chunk if not specified */
+export const DEFAULT_CHUNK_SIZE_BYTES = 500;
+
+/**
+ * Calculate adaptive chunk size based on QR container display width (in px)
+ * - Mobile (~250px): ~300 - 400 Bytes (Low Density QR Ver 8-10)
+ * - Tablet (~350px): ~650 - 750 Bytes (Mid Density QR Ver 14-16)
+ * - Desktop (400px+): ~1000 - 1200 Bytes (High Density QR Ver 20-24)
+ */
+export function calculateAdaptiveChunkSize(qrWidthPx: number): number {
+  const computed = Math.floor(qrWidthPx * 2.5);
+  return Math.min(Math.max(computed, 300), 1200);
+}
+
+/**
+ * Estimate QR Version (1 to 40) based on payload string length with Level L EC
+ */
+export function estimateQRVersion(payloadLength: number): number {
+  if (payloadLength <= 100) return 4;
+  if (payloadLength <= 250) return 8;
+  if (payloadLength <= 500) return 13;
+  if (payloadLength <= 800) return 18;
+  if (payloadLength <= 1200) return 23;
+  return 28;
+}
 
 /**
  * Generate a random 8-character alphanumeric Session ID
@@ -42,19 +71,25 @@ export function base64ToUint8Array(base64: string): Uint8Array {
   return bytes;
 }
 
+export interface PreparedStream {
+  metaFrame: CompactMetaFrame;
+  dataFrames: CompactDataFrame[];
+  allFrames: CompactQRFrame[];
+}
+
 /**
- * Slice an ArrayBuffer into uniform QRFramePayload objects
+ * Slice file into Compact Array Payloads (Meta Frame + Data Frames)
  */
-export function sliceFileIntoChunks(
+export function sliceFileIntoCompactPayloads(
   file: File,
   buffer: ArrayBuffer,
   sessionId: string,
-  chunkSize: number = CHUNK_SIZE_BYTES
-): QRFramePayload[] {
+  chunkSize: number = DEFAULT_CHUNK_SIZE_BYTES
+): PreparedStream {
   const bytes = new Uint8Array(buffer);
   const totalSize = bytes.length;
   const totalChunks = Math.ceil(totalSize / chunkSize) || 1;
-  const chunks: QRFramePayload[] = [];
+  const dataFrames: CompactDataFrame[] = [];
 
   for (let seq = 0; seq < totalChunks; seq++) {
     const start = seq * chunkSize;
@@ -62,38 +97,80 @@ export function sliceFileIntoChunks(
     const slice = bytes.subarray(start, end);
     const base64Data = uint8ArrayToBase64(slice);
 
-    chunks.push({
-      sid: sessionId,
-      fn: file.name,
-      size: totalSize,
-      total: totalChunks,
-      seq,
-      data: base64Data,
-    });
+    // Compact Data Frame tuple: [sid, seq, data]
+    dataFrames.push([sessionId, seq, base64Data]);
   }
 
-  return chunks;
+  // Compact Meta Frame tuple: [sid, -1, fn, size, total]
+  const metaFrame: CompactMetaFrame = [sessionId, -1, file.name, totalSize, totalChunks];
+
+  // Interleave Meta Frame at index 0 and throughout stream
+  const allFrames: CompactQRFrame[] = [metaFrame, ...dataFrames];
+
+  return {
+    metaFrame,
+    dataFrames,
+    allFrames,
+  };
 }
 
 /**
- * Safely parse a raw decoded string into a QRFramePayload object
+ * Safely parse incoming decoded string into a ParsedPayload
  */
-export function parseQRFramePayload(rawText: string): QRFramePayload | null {
+export function parseQRFramePayload(rawText: string): ParsedPayload | null {
   try {
-    const payload = JSON.parse(rawText) as QRFramePayload;
-    if (
-      payload &&
-      typeof payload.sid === 'string' &&
-      typeof payload.fn === 'string' &&
-      typeof payload.size === 'number' &&
-      typeof payload.total === 'number' &&
-      typeof payload.seq === 'number' &&
-      typeof payload.data === 'string'
-    ) {
-      return payload;
+    const parsed = JSON.parse(rawText);
+
+    // Case 1: Compact Array Tuple [sid, seq, data/meta...]
+    if (Array.isArray(parsed) && parsed.length >= 3) {
+      const sid = String(parsed[0]);
+      const seq = Number(parsed[1]);
+
+      if (seq === -1 && parsed.length >= 5) {
+        // Compact Meta Frame: ["sid", -1, "fn", size, total]
+        return {
+          type: 'meta',
+          sid,
+          fn: String(parsed[2]),
+          size: Number(parsed[3]),
+          total: Number(parsed[4]),
+        };
+      } else if (seq >= 0 && typeof parsed[2] === 'string') {
+        // Compact Data Frame: ["sid", seq, "data"]
+        return {
+          type: 'data',
+          sid,
+          seq,
+          data: parsed[2],
+        };
+      }
+    }
+
+    // Case 2: Legacy JSON Object Payload
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const legacy = parsed as LegacyQRFramePayload;
+      if (typeof legacy.sid === 'string') {
+        if (typeof legacy.fn === 'string' && typeof legacy.size === 'number' && typeof legacy.total === 'number') {
+          return {
+            type: 'meta',
+            sid: legacy.sid,
+            fn: legacy.fn,
+            size: legacy.size,
+            total: legacy.total,
+          };
+        }
+        if (typeof legacy.seq === 'number' && typeof legacy.data === 'string') {
+          return {
+            type: 'data',
+            sid: legacy.sid,
+            seq: legacy.seq,
+            data: legacy.data,
+          };
+        }
+      }
     }
   } catch {
-    // Parsing error or non-JSON QR payload
+    // Decoding/parsing error or non-JSON frame
   }
   return null;
 }
@@ -113,7 +190,6 @@ export function downloadReassembledFile(
   });
   const blob = new Blob(slices, { type: mimeType });
   const url = URL.createObjectURL(blob);
-
   
   const link = document.createElement('a');
   link.href = url;

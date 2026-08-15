@@ -36,44 +36,58 @@ export const ReceiverModule: React.FC = () => {
   const bgVideoRef = useRef<HTMLVideoElement | null>(null);
   const zxingReaderRef = useRef<BrowserMultiFormatReader | null>(null);
 
-  // Process decoded QR payload string
+  // Process decoded QR payload string (Handles both Meta & Data Compact Array payloads)
   const handleDecodedPayload = useCallback((rawText: string) => {
-    const payload = parseQRFramePayload(rawText);
-    if (!payload) return;
+    const parsed = parseQRFramePayload(rawText);
+    if (!parsed) return;
 
     setScannedFrameCount((prev) => prev + 1);
 
+    // If new session detected, reset or initialize
     setSessionId((currentSid) => {
-      if (!currentSid || currentSid !== payload.sid) {
-        // Initialize or switch session
-        setFileName(payload.fn);
-        setTotalSize(payload.size);
-        setTotalChunks(payload.total);
+      if (currentSid && currentSid !== parsed.sid) {
+        // Different session scanned - reset receiver state
+        setChunksMap(new Map());
         setIsComplete(false);
-        const newMap = new Map<number, Uint8Array>();
-        const byteChunk = base64ToUint8Array(payload.data);
-        newMap.set(payload.seq, byteChunk);
-        setChunksMap(newMap);
-        if (newMap.size === payload.total) {
+        setFileName('');
+        setTotalSize(0);
+        setTotalChunks(0);
+      }
+      return parsed.sid;
+    });
+
+    if (parsed.type === 'meta') {
+      // Received Metadata Frame [sid, -1, fn, size, total]
+      setFileName(parsed.fn);
+      setTotalSize(parsed.size);
+      setTotalChunks(parsed.total);
+
+      setChunksMap((prevMap) => {
+        if (prevMap.size > 0 && prevMap.size === parsed.total) {
           setIsComplete(true);
         }
-        return payload.sid;
-      } else {
-        // Add chunk to existing session
-        setChunksMap((prevMap) => {
-          if (prevMap.has(payload.seq)) return prevMap; // already acquired
-          const updatedMap = new Map(prevMap);
-          const byteChunk = base64ToUint8Array(payload.data);
-          updatedMap.set(payload.seq, byteChunk);
+        return prevMap;
+      });
 
-          if (updatedMap.size === payload.total) {
+    } else if (parsed.type === 'data') {
+      // Received Data Frame [sid, seq, data]
+      const byteChunk = base64ToUint8Array(parsed.data);
+
+      setChunksMap((prevMap) => {
+        if (prevMap.has(parsed.seq)) return prevMap; // already collected
+        const updatedMap = new Map(prevMap);
+        updatedMap.set(parsed.seq, byteChunk);
+
+        setTotalChunks((tot) => {
+          if (tot > 0 && updatedMap.size === tot) {
             setIsComplete(true);
           }
-          return updatedMap;
+          return tot;
         });
-        return currentSid;
-      }
-    });
+
+        return updatedMap;
+      });
+    }
   }, []);
 
   // Continuous background decoding using ZXing
@@ -92,7 +106,6 @@ export const ReceiverModule: React.FC = () => {
       zxingReaderRef.current = reader;
 
       if (bgVideoRef.current) {
-        // Start continuous background decoding from video device
         await reader.decodeFromVideoDevice(
           null, // Use default/back camera device
           bgVideoRef.current,
@@ -103,7 +116,6 @@ export const ReceiverModule: React.FC = () => {
           }
         );
 
-        // Capture mediaStream for viewfinder modal
         if (bgVideoRef.current.srcObject instanceof MediaStream) {
           setMediaStream(bgVideoRef.current.srcObject);
         }
@@ -135,8 +147,9 @@ export const ReceiverModule: React.FC = () => {
   }, []);
 
   const handleDownload = () => {
-    if (chunksMap.size === 0 || !fileName) return;
-    downloadReassembledFile(chunksMap, fileName);
+    if (chunksMap.size === 0) return;
+    const downloadName = fileName || `airgap_received_file_${sessionId || 'transfer'}`;
+    downloadReassembledFile(chunksMap, downloadName);
   };
 
   const handleResetSession = () => {
@@ -242,7 +255,7 @@ export const ReceiverModule: React.FC = () => {
             title={<span style={{ color: '#fff', fontSize: 24, fontWeight: 800 }}>File Reconstruction Complete!</span>}
             subTitle={
               <span style={{ color: '#94a3b8', fontSize: 15 }}>
-                All {totalChunks} chunks ({formatBytes(totalSize)}) verified and assembled cleanly for <strong>{fileName}</strong>.
+                All {totalChunks} chunks ({formatBytes(totalSize)}) verified and assembled cleanly for <strong>{fileName || 'Target File'}</strong>.
               </span>
             }
             extra={[
@@ -277,7 +290,7 @@ export const ReceiverModule: React.FC = () => {
               <Statistic
                 title={<span style={{ color: '#94a3b8', fontSize: 12 }}>Received Chunks</span>}
                 value={receivedCount}
-                suffix={`/ ${totalChunks || 0}`}
+                suffix={totalChunks > 0 ? `/ ${totalChunks}` : ''}
                 prefix={<AppstoreOutlined style={{ color: '#1677ff' }} />}
                 valueStyle={{ color: '#fff', fontWeight: 700 }}
               />
@@ -308,11 +321,11 @@ export const ReceiverModule: React.FC = () => {
       )}
 
       {/* Progress Bar */}
-      {totalChunks > 0 && (
+      {sessionId && (
         <div style={{ marginBottom: 20 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
             <Text style={{ color: '#94a3b8', fontSize: 13 }}>
-              Target File: <strong>{fileName}</strong> (Session: <code>{sessionId}</code>)
+              Target File: <strong>{fileName || 'Awaiting Meta Frame...'}</strong> (Session: <code>{sessionId}</code>)
             </Text>
             <Text style={{ color: '#fff', fontWeight: 700 }}>
               {percent}% Completed
@@ -330,7 +343,7 @@ export const ReceiverModule: React.FC = () => {
       <Card className="glass-card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
           <Title level={5} style={{ color: '#fff', margin: 0 }}>
-            No-Scroll Dynamic Chunk Matrix ($N$ = {totalChunks || 0})
+            No-Scroll Dynamic Chunk Matrix ($N$ = {totalChunks || receivedCount || 0})
           </Title>
           <Tag color="blue" style={{ borderRadius: 8 }}>
             Fixed 250px Container
@@ -339,7 +352,7 @@ export const ReceiverModule: React.FC = () => {
 
         {/* Matrix Visualization */}
         <ChunkMatrix
-          totalChunks={totalChunks}
+          totalChunks={totalChunks || receivedCount}
           acquiredChunks={chunksMap}
           fixedHeight={250}
         />
