@@ -5,15 +5,13 @@ import {
   ParsedPayload,
   LegacyQRFramePayload
 } from '../types/transfer';
+import { getPacketChunkIndices, xorByteArrays } from './fountain';
 
 /** Default fallback byte size per chunk if not specified */
 export const DEFAULT_CHUNK_SIZE_BYTES = 500;
 
 /**
  * Calculate adaptive chunk size based on QR container display width (in px)
- * - Mobile (~250px): ~300 - 400 Bytes (Low Density QR Ver 8-10)
- * - Tablet (~350px): ~650 - 750 Bytes (Mid Density QR Ver 14-16)
- * - Desktop (400px+): ~1000 - 1200 Bytes (High Density QR Ver 20-24)
  */
 export function calculateAdaptiveChunkSize(qrWidthPx: number): number {
   const computed = Math.floor(qrWidthPx * 2.5);
@@ -78,7 +76,7 @@ export interface PreparedStream {
 }
 
 /**
- * Slice file into Compact Array Payloads (Meta Frame + Data Frames)
+ * Slice file into Zero-Metadata Stream Frames (Meta Frame + Systematic/Fountain Data Frames)
  */
 export function sliceFileIntoCompactPayloads(
   file: File,
@@ -89,22 +87,46 @@ export function sliceFileIntoCompactPayloads(
   const bytes = new Uint8Array(buffer);
   const totalSize = bytes.length;
   const totalChunks = Math.ceil(totalSize / chunkSize) || 1;
-  const dataFrames: CompactDataFrame[] = [];
+  const rawChunks: Uint8Array<any>[] = [];
 
-  for (let seq = 0; seq < totalChunks; seq++) {
-    const start = seq * chunkSize;
+  // Slice raw chunks
+  for (let i = 0; i < totalChunks; i++) {
+    const start = i * chunkSize;
     const end = Math.min(start + chunkSize, totalSize);
-    const slice = bytes.subarray(start, end);
-    const base64Data = uint8ArrayToBase64(slice);
-
-    // Compact Data Frame tuple: [sid, seq, data]
-    dataFrames.push([sessionId, seq, base64Data]);
+    const chunk = new Uint8Array(end - start);
+    chunk.set(bytes.subarray(start, end));
+    rawChunks.push(chunk);
   }
 
-  // Compact Meta Frame tuple: [sid, -1, fn, size, total]
+  const dataFrames: CompactDataFrame[] = [];
+
+  // 1. Systematic Packets (k = 0 to N-1): [seq, base64Data] (ZERO metadata overhead!)
+  for (let seq = 0; seq < totalChunks; seq++) {
+    const base64Data = uint8ArrayToBase64(rawChunks[seq]);
+    dataFrames.push([seq, base64Data]);
+  }
+
+  // 2. Fountain Parity Packets (k = N to N + max(N*0.5, 20)): XOR combinations
+  const parityCount = Math.max(Math.floor(totalChunks * 0.5), 10);
+  for (let p = 0; p < parityCount; p++) {
+    const packetIndex = totalChunks + p;
+    const indices = getPacketChunkIndices(packetIndex, totalChunks);
+    
+    // XOR constituent chunks
+    let xorAcc = new Uint8Array(rawChunks[indices[0]].length);
+    xorAcc.set(rawChunks[indices[0]]);
+    for (let idx = 1; idx < indices.length; idx++) {
+      xorAcc = xorByteArrays(xorAcc, rawChunks[indices[idx]]);
+    }
+
+    const base64XorData = uint8ArrayToBase64(xorAcc);
+    // Compact Data Frame tuple: [seq, base64Data]
+    dataFrames.push([packetIndex, base64XorData]);
+  }
+
+  // Meta Frame tuple: [sid, -1, fn, size, total] (Scanned in Stage 1)
   const metaFrame: CompactMetaFrame = [sessionId, -1, file.name, totalSize, totalChunks];
 
-  // Interleave Meta Frame at index 0 and throughout stream
   const allFrames: CompactQRFrame[] = [metaFrame, ...dataFrames];
 
   return {
@@ -121,27 +143,25 @@ export function parseQRFramePayload(rawText: string): ParsedPayload | null {
   try {
     const parsed = JSON.parse(rawText);
 
-    // Case 1: Compact Array Tuple [sid, seq, data/meta...]
-    if (Array.isArray(parsed) && parsed.length >= 3) {
-      const sid = String(parsed[0]);
-      const seq = Number(parsed[1]);
-
-      if (seq === -1 && parsed.length >= 5) {
+    // Case 1: Streamlined Array Tuple
+    if (Array.isArray(parsed)) {
+      if (parsed.length >= 5 && parsed[1] === -1) {
         // Compact Meta Frame: ["sid", -1, "fn", size, total]
         return {
           type: 'meta',
-          sid,
+          sid: String(parsed[0]),
           fn: String(parsed[2]),
           size: Number(parsed[3]),
           total: Number(parsed[4]),
         };
-      } else if (seq >= 0 && typeof parsed[2] === 'string') {
-        // Compact Data Frame: ["sid", seq, "data"]
+      }
+
+      if (parsed.length >= 2 && typeof parsed[0] === 'number' && typeof parsed[1] === 'string') {
+        // Zero-Metadata Data Frame: [seq, "base64Data"]
         return {
           type: 'data',
-          sid,
-          seq,
-          data: parsed[2],
+          seq: Number(parsed[0]),
+          data: parsed[1],
         };
       }
     }
@@ -149,24 +169,21 @@ export function parseQRFramePayload(rawText: string): ParsedPayload | null {
     // Case 2: Legacy JSON Object Payload
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       const legacy = parsed as LegacyQRFramePayload;
-      if (typeof legacy.sid === 'string') {
-        if (typeof legacy.fn === 'string' && typeof legacy.size === 'number' && typeof legacy.total === 'number') {
-          return {
-            type: 'meta',
-            sid: legacy.sid,
-            fn: legacy.fn,
-            size: legacy.size,
-            total: legacy.total,
-          };
-        }
-        if (typeof legacy.seq === 'number' && typeof legacy.data === 'string') {
-          return {
-            type: 'data',
-            sid: legacy.sid,
-            seq: legacy.seq,
-            data: legacy.data,
-          };
-        }
+      if (typeof legacy.fn === 'string' && typeof legacy.size === 'number' && typeof legacy.total === 'number') {
+        return {
+          type: 'meta',
+          sid: legacy.sid || 'legacy',
+          fn: legacy.fn,
+          size: legacy.size,
+          total: legacy.total,
+        };
+      }
+      if (typeof legacy.seq === 'number' && typeof legacy.data === 'string') {
+        return {
+          type: 'data',
+          seq: legacy.seq,
+          data: legacy.data,
+        };
       }
     }
   } catch {

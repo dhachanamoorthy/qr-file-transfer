@@ -1,26 +1,26 @@
 /**
- * Compact Array Payload Protocol Types
+ * Streamlined Protocol Types with Fountain Code (FEC) Support
  * 
- * Data Frame (seq >= 0): [sid, seq, data]
- * Meta Frame (seq = -1): [sid, -1, fn, size, total]
+ * Meta Frame (scanned in Stage 1): [sid, -1, fn, size, total]
+ * Data Frame (scanned in Stage 2): [seq, data]  <-- ZERO metadata overhead!
  */
-export type CompactDataFrame = [string, number, string];
 export type CompactMetaFrame = [string, -1, string, number, number];
-export type CompactQRFrame = CompactDataFrame | CompactMetaFrame;
+export type CompactDataFrame = [number, string];
+export type CompactQRFrame = CompactMetaFrame | CompactDataFrame;
 
 /** Legacy JSON Payload Structure (Fallback compatibility) */
 export interface LegacyQRFramePayload {
-  sid: string;
+  sid?: string;
   fn?: string;
   size?: number;
   total?: number;
   seq: number;
-  data?: string;
+  data: string;
 }
 
 export type ParsedPayload =
   | { type: 'meta'; sid: string; fn: string; size: number; total: number }
-  | { type: 'data'; sid: string; seq: number; data: string };
+  | { type: 'data'; seq: number; data: string };
 
 export type TransferMode = 'home' | 'send' | 'receive';
 
