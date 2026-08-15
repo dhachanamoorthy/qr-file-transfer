@@ -1,12 +1,11 @@
 /**
- * Compact Tuple Protocol Types with Native GZIP Compression
+ * Direct Stream Payload Protocol Type
  * 
- * Meta Frame (Stage 1): [sid, -1, fn, originalSize, compressedSize, totalChunks]
- * Data Frame (Stage 2): [seq, data]  <-- Zero metadata overhead in data frames!
+ * Each chunk frame contains: [sid, seq, total, data]
+ * Zero separate meta-scan step needed!
  */
-export type CompactMetaFrame = [string, -1, string, number, number, number];
-export type CompactDataFrame = [number, string];
-export type CompactQRFrame = CompactMetaFrame | CompactDataFrame;
+export type DirectChunkFrame = [string, number, number, string];
+export type CompactQRFrame = DirectChunkFrame;
 
 export interface LegacyQRFramePayload {
   sid?: string;
@@ -17,16 +16,12 @@ export interface LegacyQRFramePayload {
   data: string;
 }
 
-export type ParsedPayload =
-  | {
-      type: 'meta';
-      sid: string;
-      fn: string;
-      originalSize: number;
-      compressedSize: number;
-      total: number;
-    }
-  | { type: 'data'; seq: number; data: string };
+export type ParsedPayload = {
+  sid: string;
+  seq: number;
+  total: number;
+  data: string;
+};
 
 export type TransferMode = 'home' | 'send' | 'receive';
 

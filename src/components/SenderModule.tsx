@@ -12,19 +12,18 @@ import {
   SettingOutlined,
   InfoCircleOutlined,
   ExpandOutlined,
-  RocketOutlined,
-  QrcodeOutlined,
   CompressOutlined
 } from '@ant-design/icons';
 import { QRCodeSVG } from 'qrcode.react';
-import { CompactQRFrame, FileMetadata } from '../types/transfer';
+import { DirectChunkFrame, FileMetadata } from '../types/transfer';
 import {
   sliceFileIntoCompactPayloads,
   generateSessionId,
   formatBytes,
   calculateAdaptiveChunkSize,
   estimateQRVersion,
-  compressBuffer
+  compressBuffer,
+  DEFAULT_CHUNK_SIZE_BYTES
 } from '../utils/chunker';
 
 const { Title, Text } = Typography;
@@ -32,30 +31,29 @@ const { Dragger } = Upload;
 
 export const SenderModule: React.FC = () => {
   const [file, setFile] = useState<File | null>(null);
-  const [allFrames, setAllFrames] = useState<CompactQRFrame[]>([]);
+  const [allFrames, setAllFrames] = useState<DirectChunkFrame[]>([]);
   const [metadata, setMetadata] = useState<FileMetadata | null>(null);
   const [currentFrameIndex, setCurrentFrameIndex] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
-  const [isStaged, setIsStaged] = useState<boolean>(false);
   const [isCompressing, setIsCompressing] = useState<boolean>(false);
   const [fps, setFps] = useState<number>(8);
   
   // Responsive Display Sizing
-  const [qrSize, setQrSize] = useState<number>(340);
+  const [qrSize, setQrSize] = useState<number>(320);
   const [isAutoChunkSize, setIsAutoChunkSize] = useState<boolean>(true);
-  const [manualChunkSize, setManualChunkSize] = useState<number>(500);
+  const [manualChunkSize, setManualChunkSize] = useState<number>(DEFAULT_CHUNK_SIZE_BYTES);
 
   const animationTimerRef = useRef<number | null>(null);
 
-  // Compute active chunk size
+  // Compute active chunk size (Default ~350B for instant mobile optical read)
   const activeChunkSize = isAutoChunkSize
     ? calculateAdaptiveChunkSize(qrSize)
     : manualChunkSize;
 
-  // Responsive QR Size calculation: min(Viewport Width * 0.75, 400px)
+  // Responsive QR Size calculation: min(Viewport Width * 0.75, 380px)
   const updateQrSize = useCallback(() => {
     const width = window.innerWidth;
-    const computedSize = Math.min(Math.floor(width * 0.75), 400);
+    const computedSize = Math.min(Math.floor(width * 0.75), 380);
     setQrSize(Math.max(computedSize, 220));
   }, []);
 
@@ -65,7 +63,7 @@ export const SenderModule: React.FC = () => {
     return () => window.removeEventListener('resize', updateQrSize);
   }, [updateQrSize]);
 
-  // Process file with GZIP compression into Compact Stream Payloads
+  // Process file with GZIP compression into Direct Stream Payloads
   const processFile = useCallback(async (selectedFile: File, chunkSize: number) => {
     setIsCompressing(true);
     const reader = new FileReader();
@@ -80,7 +78,7 @@ export const SenderModule: React.FC = () => {
       const compressedBytes = await compressBuffer(buffer);
       const sid = generateSessionId();
 
-      // 2. Slice into Zero-Metadata Stream Payload
+      // 2. Direct Chunk Payload Slicing [sid, seq, total, data]
       const prepared = sliceFileIntoCompactPayloads(
         selectedFile,
         selectedFile.size,
@@ -107,8 +105,7 @@ export const SenderModule: React.FC = () => {
       setAllFrames(prepared.allFrames);
       setMetadata(meta);
       setCurrentFrameIndex(0);
-      setIsStaged(true);
-      setIsPlaying(false);
+      setIsPlaying(true); // Direct Stream: Start streaming immediately upon upload!
       setIsCompressing(false);
     };
     reader.readAsArrayBuffer(selectedFile);
@@ -144,38 +141,27 @@ export const SenderModule: React.FC = () => {
 
   const handleReset = () => {
     setIsPlaying(false);
-    setIsStaged(false);
     setFile(null);
     setAllFrames([]);
     setMetadata(null);
     setCurrentFrameIndex(0);
   };
 
-  const handleStartBroadcast = () => {
-    setIsStaged(false);
-    setIsPlaying(true);
-  };
-
-  const renderedFrameIndex = isStaged ? 0 : currentFrameIndex;
-  const currentFrame = allFrames[renderedFrameIndex];
+  const currentFrame = allFrames[currentFrameIndex];
   const currentPayloadString = currentFrame ? JSON.stringify(currentFrame) : '';
   const currentQRVersion = currentPayloadString ? estimateQRVersion(currentPayloadString.length) : 8;
 
-  const isMetaFrame = Array.isArray(currentFrame) && currentFrame[1] === -1;
-  const seqIdx = currentFrame && typeof currentFrame[0] === 'number' && !isMetaFrame ? currentFrame[0] : 0;
-  const dataSeqDisplay = isMetaFrame
-    ? 'File Meta Info QR (Compact Tuple)'
-    : `Chunk ${seqIdx + 1} / ${metadata?.totalChunks || 0}`;
+  const dataSeqDisplay = `Chunk ${currentFrameIndex + 1} / ${allFrames.length}`;
 
   return (
-    <div style={{ maxWidth: 900, margin: '0 auto', padding: '24px 16px' }}>
-      <Title level={3} style={{ color: '#fff', marginBottom: 24, textAlign: 'center' }}>
+    <div style={{ maxWidth: 900, margin: '0 auto', padding: '16px 12px', boxSizing: 'border-box' }}>
+      <Title level={3} style={{ color: '#fff', marginBottom: 20, textAlign: 'center' }}>
         Sender Module
       </Title>
 
       {!file ? (
         /* File Ingestion Stage */
-        <Card className="glass-card" style={{ padding: 24 }}>
+        <Card className="glass-card" style={{ padding: 16 }}>
           <div className="custom-dragger">
             <Dragger
               name="file"
@@ -188,33 +174,27 @@ export const SenderModule: React.FC = () => {
               id="file-uploader-dragger"
             >
               <p className="ant-upload-drag-icon">
-                <InboxOutlined style={{ fontSize: 54, color: '#1677ff' }} />
+                <InboxOutlined style={{ fontSize: 48, color: '#1677ff' }} />
               </p>
-              <p className="ant-upload-text" style={{ color: '#fff', fontSize: 18, fontWeight: 600 }}>
-                Click or drag file to stage for optical stream
+              <p className="ant-upload-text" style={{ color: '#fff', fontSize: 16, fontWeight: 600 }}>
+                Click or drag file to start streaming immediately
               </p>
-              <p className="ant-upload-hint" style={{ color: '#94a3b8' }}>
-                Files are compressed locally using GZIP and converted to bright high-contrast QR frames.
+              <p className="ant-upload-hint" style={{ color: '#94a3b8', fontSize: 12 }}>
+                GZIP compressed & sliced into high-speed QR chunks for instant mobile optical acquisition.
               </p>
             </Dragger>
           </div>
         </Card>
       ) : (
-        /* Staged or Active Transmission Stage */
-        <Row gutter={[24, 24]}>
-          {/* QR Display Stage with BRIGHT WHITE HIGH-CONTRAST BACKGROUND & ENHANCED ALIGNMENT PATTERNS */}
+        /* Active Transmission Stage */
+        <Row gutter={[20, 20]}>
+          {/* QR Display Stage with BRIGHT WHITE HIGH-CONTRAST BACKGROUND & LEVEL M ALIGNMENT PATTERNS */}
           <Col xs={24} md={14}>
             <Card className="glass-card" style={{ textAlign: 'center', padding: 12 }}>
-              <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                {isStaged ? (
-                  <Tag color="cyan" icon={<QrcodeOutlined />} style={{ borderRadius: 12, padding: '4px 12px' }}>
-                    Staged: Scan File Meta Info First
-                  </Tag>
-                ) : (
-                  <Tag color={isPlaying ? 'processing' : 'warning'} style={{ borderRadius: 12, padding: '4px 12px' }}>
-                    {isPlaying ? 'Streaming Active' : 'Stream Paused'}
-                  </Tag>
-                )}
+              <div style={{ marginBottom: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                <Tag color={isPlaying ? 'processing' : 'warning'} style={{ borderRadius: 12, padding: '4px 10px' }}>
+                  {isPlaying ? 'Streaming Active' : 'Stream Paused'}
+                </Tag>
 
                 <Space size={4}>
                   <Tag color="purple" style={{ borderRadius: 12 }}>
@@ -230,11 +210,11 @@ export const SenderModule: React.FC = () => {
               <div
                 className="qr-stage-container"
                 style={{
-                  width: qrSize + 48,
-                  height: qrSize + 48,
+                  width: qrSize + 36,
+                  height: qrSize + 36,
                   background: '#ffffff',
-                  borderRadius: 24,
-                  padding: 24,
+                  borderRadius: 20,
+                  padding: 18,
                   boxShadow: '0 16px 48px rgba(255, 255, 255, 0.25), 0 0 0 1px rgba(255, 255, 255, 0.8)',
                   display: 'flex',
                   alignItems: 'center',
@@ -250,63 +230,40 @@ export const SenderModule: React.FC = () => {
                     includeMargin={true}
                     bgColor="#ffffff"
                     fgColor="#000000"
-                    style={{ shapeRendering: 'crispEdges' }} // Crisp alignment pattern box edges
+                    style={{ shapeRendering: 'crispEdges' }}
                   />
                 )}
               </div>
 
               {/* Status & Control Actions */}
-              <div style={{ marginTop: 20 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                  <Text style={{ color: isMetaFrame ? '#06b6d4' : '#94a3b8', fontSize: 13, fontWeight: 600 }}>
+              <div style={{ marginTop: 16 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                  <Text style={{ color: '#94a3b8', fontSize: 13, fontWeight: 600 }}>
                     {dataSeqDisplay}
                   </Text>
                   <Text style={{ color: '#fff', fontWeight: 600, fontSize: 13 }}>
-                    Frame {renderedFrameIndex + 1} / {allFrames.length}
+                    Frame {currentFrameIndex + 1} / {allFrames.length}
                   </Text>
                 </div>
                 <Progress
-                  percent={parseFloat((((renderedFrameIndex + 1) / allFrames.length) * 100).toFixed(1))}
+                  percent={parseFloat((((currentFrameIndex + 1) / allFrames.length) * 100).toFixed(1))}
                   showInfo={false}
                   strokeColor={{ '0%': '#1677ff', '100%': '#06b6d4' }}
                 />
               </div>
 
               {/* Controls */}
-              <Space size="middle" style={{ marginTop: 24, flexWrap: 'wrap', justifyContent: 'center' }}>
-                {isStaged ? (
-                  <Button
-                    type="primary"
-                    size="large"
-                    icon={<RocketOutlined />}
-                    onClick={handleStartBroadcast}
-                    disabled={isCompressing}
-                    style={{
-                      borderRadius: 12,
-                      height: 48,
-                      padding: '0 32px',
-                      fontSize: 16,
-                      fontWeight: 700,
-                      background: 'linear-gradient(135deg, #10b981 0%, #06b6d4 100%)',
-                      border: 'none',
-                      boxShadow: '0 8px 24px rgba(16, 185, 129, 0.4)'
-                    }}
-                    id="btn-start-stream-broadcast"
-                  >
-                    Start Stream Broadcast
-                  </Button>
-                ) : (
-                  <Button
-                    type="primary"
-                    size="large"
-                    icon={isPlaying ? <PauseCircleOutlined /> : <PlayCircleOutlined />}
-                    onClick={() => setIsPlaying(!isPlaying)}
-                    style={{ borderRadius: 10, minWidth: 140 }}
-                    id="btn-toggle-stream"
-                  >
-                    {isPlaying ? 'Pause Stream' : 'Resume Stream'}
-                  </Button>
-                )}
+              <Space size="middle" style={{ marginTop: 20, flexWrap: 'wrap', justifyContent: 'center' }}>
+                <Button
+                  type="primary"
+                  size="large"
+                  icon={isPlaying ? <PauseCircleOutlined /> : <PlayCircleOutlined />}
+                  onClick={() => setIsPlaying(!isPlaying)}
+                  style={{ borderRadius: 10, minWidth: 130 }}
+                  id="btn-toggle-stream"
+                >
+                  {isPlaying ? 'Pause Stream' : 'Resume Stream'}
+                </Button>
 
                 <Button
                   danger
@@ -324,12 +281,12 @@ export const SenderModule: React.FC = () => {
 
           {/* Metadata & Controls Panel */}
           <Col xs={24} md={10}>
-            <Space direction="vertical" size="large" style={{ width: '100%' }}>
+            <Space direction="vertical" size="middle" style={{ width: '100%' }}>
               {/* Metadata & Compression Card */}
               <Card className="glass-card">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-                  <Title level={5} style={{ color: '#fff', margin: 0 }}>
-                    <FileOutlined style={{ marginRight: 8, color: '#1677ff' }} /> File & Compression Info
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                  <Title level={5} style={{ color: '#fff', margin: 0, fontSize: 15 }}>
+                    <FileOutlined style={{ marginRight: 6, color: '#1677ff' }} /> File & Stream Info
                   </Title>
                   {metadata && metadata.compressionRatio > 0 && (
                     <Tag color="green" icon={<CompressOutlined />} style={{ borderRadius: 10, fontWeight: 700 }}>
@@ -338,42 +295,42 @@ export const SenderModule: React.FC = () => {
                   )}
                 </div>
                 
-                <Row gutter={[16, 16]}>
+                <Row gutter={[12, 12]}>
                   <Col span={24}>
-                    <Text style={{ color: '#94a3b8', fontSize: 12 }}>File Name</Text>
-                    <div style={{ color: '#fff', fontWeight: 600, wordBreak: 'break-all' }}>
+                    <Text style={{ color: '#94a3b8', fontSize: 11 }}>File Name</Text>
+                    <div style={{ color: '#fff', fontWeight: 600, fontSize: 14, wordBreak: 'break-all' }}>
                       {metadata?.name}
                     </div>
                   </Col>
                   <Col span={12}>
                     <Statistic
-                      title={<span style={{ color: '#94a3b8', fontSize: 12 }}>Original Size</span>}
+                      title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Original Size</span>}
                       value={metadata ? formatBytes(metadata.originalSize) : '0 B'}
-                      valueStyle={{ color: '#fff', fontSize: 16, fontWeight: 700 }}
+                      valueStyle={{ color: '#fff', fontSize: 15, fontWeight: 700 }}
                     />
                   </Col>
                   <Col span={12}>
                     <Statistic
-                      title={<span style={{ color: '#94a3b8', fontSize: 12 }}>GZIP Compressed</span>}
+                      title={<span style={{ color: '#94a3b8', fontSize: 11 }}>GZIP Stream</span>}
                       value={metadata ? formatBytes(metadata.compressedSize) : '0 B'}
-                      valueStyle={{ color: '#10b981', fontSize: 16, fontWeight: 700 }}
+                      valueStyle={{ color: '#10b981', fontSize: 15, fontWeight: 700 }}
                     />
                   </Col>
                   <Col span={12}>
                     <Statistic
-                      title={<span style={{ color: '#94a3b8', fontSize: 12 }}>Data Chunks (N)</span>}
+                      title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Data Chunks (N)</span>}
                       value={metadata?.totalChunks || 0}
                       prefix={<AppstoreOutlined style={{ color: '#06b6d4' }} />}
-                      valueStyle={{ color: '#fff', fontSize: 16, fontWeight: 700 }}
+                      valueStyle={{ color: '#fff', fontSize: 15, fontWeight: 700 }}
                     />
                   </Col>
                   <Col span={12}>
                     <Statistic
-                      title={<span style={{ color: '#94a3b8', fontSize: 12 }}>Est. Cycle Time</span>}
+                      title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Est. Cycle Time</span>}
                       value={(allFrames.length / fps).toFixed(1)}
                       suffix="sec"
                       prefix={<ClockCircleOutlined style={{ color: '#10b981' }} />}
-                      valueStyle={{ color: '#10b981', fontSize: 16, fontWeight: 700 }}
+                      valueStyle={{ color: '#10b981', fontSize: 15, fontWeight: 700 }}
                     />
                   </Col>
                 </Row>
@@ -381,17 +338,17 @@ export const SenderModule: React.FC = () => {
 
               {/* Speed & Dynamic Screen Tuning Controls Panel */}
               <Card className="glass-card">
-                <Title level={5} style={{ color: '#fff', marginTop: 0, marginBottom: 16 }}>
-                  <SettingOutlined style={{ marginRight: 8, color: '#06b6d4' }} /> Transmission Controls
+                <Title level={5} style={{ color: '#fff', marginTop: 0, marginBottom: 12, fontSize: 15 }}>
+                  <SettingOutlined style={{ marginRight: 6, color: '#06b6d4' }} /> Transmission Controls
                 </Title>
 
                 {/* FPS Slider */}
-                <div style={{ marginBottom: 20 }}>
+                <div style={{ marginBottom: 16 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <Text style={{ color: '#94a3b8' }}>
-                      <ThunderboltOutlined style={{ marginRight: 6, color: '#06b6d4' }} /> Stream Speed (FPS)
+                    <Text style={{ color: '#94a3b8', fontSize: 13 }}>
+                      <ThunderboltOutlined style={{ marginRight: 4, color: '#06b6d4' }} /> Stream Speed (FPS)
                     </Text>
-                    <Tag color="cyan" style={{ fontSize: 14, fontWeight: 700, margin: 0 }}>
+                    <Tag color="cyan" style={{ fontSize: 13, fontWeight: 700, margin: 0 }}>
                       {fps} FPS
                     </Tag>
                   </div>
@@ -410,11 +367,11 @@ export const SenderModule: React.FC = () => {
                 </div>
 
                 {/* Screen-Aware Adaptive Chunk Sizing Toggle */}
-                <div style={{ borderTop: '1px solid rgba(255, 255, 255, 0.08)', paddingTop: 16 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-                    <Space size={6}>
+                <div style={{ borderTop: '1px solid rgba(255, 255, 255, 0.08)', paddingTop: 12 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                    <Space size={4}>
                       <ExpandOutlined style={{ color: '#1677ff' }} />
-                      <Text style={{ color: '#fff', fontWeight: 600, fontSize: 13 }}>
+                      <Text style={{ color: '#fff', fontWeight: 600, fontSize: 12 }}>
                         Screen-Aware QR Auto-Scaling
                       </Text>
                       <Tooltip title="Dynamically scales chunk size and QR Version density based on display container width.">
@@ -429,27 +386,27 @@ export const SenderModule: React.FC = () => {
                   </div>
 
                   {isAutoChunkSize ? (
-                    <div style={{ background: 'rgba(22, 119, 255, 0.1)', border: '1px solid rgba(22, 119, 255, 0.2)', padding: '10px 14px', borderRadius: 10 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
-                        <span style={{ color: '#94a3b8' }}>Rendered Canvas: {qrSize}px</span>
+                    <div style={{ background: 'rgba(22, 119, 255, 0.1)', border: '1px solid rgba(22, 119, 255, 0.2)', padding: '8px 12px', borderRadius: 8 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
+                        <span style={{ color: '#94a3b8' }}>Canvas: {qrSize}px</span>
                         <Tag color="blue" style={{ margin: 0, fontWeight: 700 }}>
                           {activeChunkSize} B / Chunk
                         </Tag>
                       </div>
                     </div>
                   ) : (
-                    <div style={{ marginTop: 12 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                        <Text style={{ color: '#94a3b8', fontSize: 12 }}>Manual Chunk Size</Text>
+                    <div style={{ marginTop: 8 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 2 }}>
+                        <Text style={{ color: '#94a3b8', fontSize: 11 }}>Manual Chunk Size</Text>
                         <Tag color="blue" style={{ margin: 0 }}>{manualChunkSize} B</Tag>
                       </div>
                       <Slider
-                        min={200}
-                        max={1200}
+                        min={150}
+                        max={800}
                         step={50}
                         value={manualChunkSize}
                         onChange={(val) => setManualChunkSize(val)}
-                        marks={{ 200: '200B', 500: '500B', 1200: '1200B' }}
+                        marks={{ 150: '150B', 350: '350B', 800: '800B' }}
                       />
                     </div>
                   )}
