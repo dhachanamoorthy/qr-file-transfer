@@ -227,7 +227,7 @@ export const SenderModule: React.FC = () => {
                   <QRCodeSVG
                     value={currentPayloadString}
                     size={qrSize}
-                    level="M" // Medium Error Correction (15%) forces larger/more alignment pattern grids & fault tolerance
+                    level="L" // Medium Error Correction (15%) forces larger/more alignment pattern grids & fault tolerance
                     includeMargin={true}
                     bgColor="#ffffff"
                     fgColor="#000000"
