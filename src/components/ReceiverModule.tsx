@@ -1,331 +1,335 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Card, Button, Progress, Space, Typography, Row, Col, Tag, Statistic, Alert, Popconfirm, Result } from 'antd';
+import {
+  Card, Button, Progress, Space, Typography, Row, Col,
+  Tag, Statistic, Alert, Popconfirm, Result,
+} from 'antd';
 import {
   SyncOutlined,
-  CameraOutlined,
   DownloadOutlined,
   DeleteOutlined,
   FileTextOutlined,
   AppstoreOutlined,
-  ExclamationCircleOutlined,
   ScanOutlined,
-  CheckCircleOutlined
+  CheckCircleOutlined,
 } from '@ant-design/icons';
-import { BrowserMultiFormatReader } from '@zxing/library';
-import { parseQRFramePayload, base64ToUint8Array, downloadReassembledFile, formatBytes } from '../utils/chunker';
+import jsQR from 'jsqr';
+import {
+  parseQRFramePayload,
+  base64ToUint8Array,
+  downloadReassembledFile,
+  formatBytes,
+} from '../utils/chunker';
 import { ChunkMatrix } from './ChunkMatrix';
-import { ViewfinderModal } from './ViewfinderModal';
 
 const { Title, Text } = Typography;
 
 export const ReceiverModule: React.FC = () => {
-  // Transfer State
-  const [sessionId, setSessionId] = useState<string | null>(null);
+  // ── Transfer state ──────────────────────────────────────────────────────
+  const [sessionId, setSessionId]     = useState<string | null>(null);
+  const [fileName, setFileName]       = useState<string>('received_file');
   const [totalChunks, setTotalChunks] = useState<number>(0);
-  const [chunksMap, setChunksMap] = useState<Map<number, Uint8Array>>(new Map());
-  const [isComplete, setIsComplete] = useState<boolean>(false);
+  const [chunksMap, setChunksMap]     = useState<Map<number, Uint8Array>>(new Map());
+  const [isComplete, setIsComplete]   = useState<boolean>(false);
   const [isDownloading, setIsDownloading] = useState<boolean>(false);
-  
-  // Optical Performance Counters
-  const [totalCameraScans, setTotalCameraScans] = useState<number>(0);
 
-  // Scanner & Stream State
-  const [isScanning, setIsScanning] = useState<boolean>(false);
+  // ── Optical performance ─────────────────────────────────────────────────
+  const [totalScans, setTotalScans]     = useState<number>(0); // every decoded frame
+  const [uniqueDecodes, setUniqueDecodes] = useState<number>(0); // new chunks only
+
+  // ── Camera state ────────────────────────────────────────────────────────
+  const [isScanning, setIsScanning]   = useState<boolean>(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
-  const [mediaStream, setMediaStream] = useState<MediaStream | null>(null);
 
-  // Video Element Refs
-  const bgVideoRef = useRef<HTMLVideoElement | null>(null);
-  const inlineVideoRef = useRef<HTMLVideoElement | null>(null);
-  const zxingReaderRef = useRef<BrowserMultiFormatReader | null>(null);
+  // ── Refs ────────────────────────────────────────────────────────────────
+  const videoRef    = useRef<HTMLVideoElement>(null);
+  const canvasRef   = useRef<HTMLCanvasElement>(null);
+  const rafRef      = useRef<number | null>(null);
+  const streamRef   = useRef<MediaStream | null>(null);
+  // Keep a ref-copy of chunksMap so the rAF loop can read it without a stale closure
+  const chunksRef   = useRef<Map<number, Uint8Array>>(new Map());
+  const completeRef = useRef<boolean>(false);
 
-  // Instant Direct Stream Frame Processor [sid, seq, total, data]
-  const handleDecodedPayload = useCallback((rawText: string) => {
-    const parsed = parseQRFramePayload(rawText);
-    if (!parsed) return;
+  // Sync ref whenever state changes
+  useEffect(() => { chunksRef.current = chunksMap; }, [chunksMap]);
+  useEffect(() => { completeRef.current = isComplete; }, [isComplete]);
 
-    setTotalCameraScans((prev) => prev + 1);
+  // ── jsQR decode loop (runs on every camera frame via rAF) ───────────────
+  const tickDecode = useCallback(() => {
+    if (completeRef.current) return; // stop when done
 
-    // If new session detected, reset state
-    setSessionId((currentSid) => {
-      if (currentSid && currentSid !== parsed.sid) {
-        setChunksMap(new Map());
-        setIsComplete(false);
-      }
-      return parsed.sid;
-    });
+    const video  = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas || video.readyState < 2) {
+      rafRef.current = requestAnimationFrame(tickDecode);
+      return;
+    }
 
-    // Set total chunks directly from frame
-    setTotalChunks(parsed.total);
+    const w = video.videoWidth;
+    const h = video.videoHeight;
+    if (w === 0 || h === 0) {
+      rafRef.current = requestAnimationFrame(tickDecode);
+      return;
+    }
 
-    // Process chunk data frame
-    const byteChunk = base64ToUint8Array(parsed.data);
+    canvas.width  = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) { rafRef.current = requestAnimationFrame(tickDecode); return; }
 
-    setChunksMap((prevMap) => {
-      if (prevMap.has(parsed.seq)) return prevMap; // Ignore duplicate scans without state mutation
-      const updatedMap = new Map(prevMap);
-      updatedMap.set(parsed.seq, byteChunk);
+    ctx.drawImage(video, 0, 0, w, h);
+    const imageData = ctx.getImageData(0, 0, w, h);
+    const code = jsQR(imageData.data, w, h, { inversionAttempts: 'dontInvert' });
 
-      if (updatedMap.size === parsed.total && parsed.total > 0) {
-        setIsComplete(true);
-      }
+    if (code) {
+      setTotalScans((n) => n + 1);
+      const parsed = parseQRFramePayload(code.data);
+      if (parsed) {
+        // ── Session management ────────────────────────────────────────────
+        const currentMap = chunksRef.current;
+        const sid = parsed.sid;
 
-      return updatedMap;
-    });
-  }, []);
-
-  // Continuous camera decoding using ZXing
-  const startBackgroundScanner = useCallback(async () => {
-    try {
-      setCameraError(null);
-      setIsScanning(true);
-
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        setCameraError('Camera access is not supported on this browser context (requires HTTPS or localhost).');
-        setIsScanning(false);
-        return;
-      }
-
-      const reader = new BrowserMultiFormatReader();
-      zxingReaderRef.current = reader;
-
-      const targetVideo = inlineVideoRef.current || bgVideoRef.current;
-
-      if (targetVideo) {
-        await reader.decodeFromVideoDevice(
-          null, // Use default back camera device
-          targetVideo,
-          (result, err) => {
-            if (result && result.getText()) {
-              handleDecodedPayload(result.getText());
-            }
+        // If a brand-new session arrives, reset everything
+        setSessionId((prev) => {
+          if (prev && prev !== sid) {
+            // new session → reset
+            chunksRef.current = new Map();
+            setChunksMap(new Map());
+            setTotalChunks(0);
+            setFileName('received_file');
+            setTotalScans(0);
+            setUniqueDecodes(0);
+            completeRef.current = false;
+            setIsComplete(false);
           }
-        );
+          return sid;
+        });
 
-        if (targetVideo.srcObject instanceof MediaStream) {
-          setMediaStream(targetVideo.srcObject);
+        // ── Store filename from first frame ───────────────────────────────
+        if (parsed.fn) {
+          setFileName(parsed.fn);
+        }
+
+        setTotalChunks(parsed.total);
+
+        // ── Only store new chunks ─────────────────────────────────────────
+        if (!currentMap.has(parsed.seq)) {
+          const byteChunk = base64ToUint8Array(parsed.data);
+          const updatedMap = new Map(currentMap);
+          updatedMap.set(parsed.seq, byteChunk);
+          chunksRef.current = updatedMap;
+          setChunksMap(updatedMap);
+          setUniqueDecodes((n) => n + 1);
+
+          if (updatedMap.size === parsed.total && parsed.total > 0) {
+            completeRef.current = true;
+            setIsComplete(true);
+            stopCamera();
+            return; // no more rAF after completion
+          }
         }
       }
-    } catch (err: any) {
-      console.error('Camera initialization error:', err);
-      setCameraError(err?.message || 'Unable to access camera device.');
-      setIsScanning(false);
     }
-  }, [handleDecodedPayload]);
 
-  const stopBackgroundScanner = useCallback(() => {
-    if (zxingReaderRef.current) {
-      zxingReaderRef.current.reset();
-      zxingReaderRef.current = null;
-    }
-    if (mediaStream) {
-      mediaStream.getTracks().forEach((track) => track.stop());
-      setMediaStream(null);
-    }
+    rafRef.current = requestAnimationFrame(tickDecode);
+  }, []); // intentionally empty deps – all mutable state via refs
+
+  // ── Camera start / stop ─────────────────────────────────────────────────
+  const startCamera = useCallback(async () => {
+    setCameraError(null);
     setIsScanning(false);
-  }, [mediaStream]);
 
-  // Start camera when component mounts or until transfer complete
-  useEffect(() => {
-    if (!isComplete) {
-      startBackgroundScanner();
-    } else {
-      stopBackgroundScanner(); // Stop camera when completed!
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraError('Camera requires HTTPS or localhost.');
+      return;
     }
-    return () => {
-      stopBackgroundScanner();
-    };
-  }, [isComplete]);
 
+    try {
+      // Prefer rear camera; ask for highest available resolution
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: 'environment' },
+          width:  { ideal: 1920 },
+          height: { ideal: 1080 },
+        },
+        audio: false,
+      });
+
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play().catch(() => {});
+      }
+      setIsScanning(true);
+      rafRef.current = requestAnimationFrame(tickDecode);
+    } catch (err: any) {
+      console.error('Camera error:', err);
+      setCameraError(err?.message || 'Unable to access camera.');
+    }
+  }, [tickDecode]);
+
+  const stopCamera = useCallback(() => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) videoRef.current.srcObject = null;
+    setIsScanning(false);
+  }, []);
+
+  // Start camera on mount; stop on unmount
+  useEffect(() => {
+    startCamera();
+    return () => stopCamera();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Download ────────────────────────────────────────────────────────────
   const handleDownload = async () => {
     if (chunksMap.size === 0) return;
     setIsDownloading(true);
     try {
-      const downloadName = `airgap_received_${sessionId || 'file'}.bin`;
-      await downloadReassembledFile(chunksMap, downloadName);
+      await downloadReassembledFile(chunksMap, fileName);
     } finally {
       setIsDownloading(false);
     }
   };
 
-  const handleResetSession = () => {
+  // ── Reset ───────────────────────────────────────────────────────────────
+  const handleReset = () => {
+    stopCamera();
     setSessionId(null);
+    setFileName('received_file');
     setTotalChunks(0);
-    setChunksMap(new Map());
+    const fresh = new Map<number, Uint8Array>();
+    chunksRef.current = fresh;
+    setChunksMap(fresh);
     setIsComplete(false);
-    setTotalCameraScans(0);
-    startBackgroundScanner();
+    completeRef.current = false;
+    setTotalScans(0);
+    setUniqueDecodes(0);
+    startCamera();
   };
 
+  // ── Derived values ───────────────────────────────────────────────────────
   const receivedCount = chunksMap.size;
   const percent = totalChunks > 0 ? Math.round((receivedCount / totalChunks) * 100) : 0;
-  
-  // Calculate total received byte volume
   let receivedBytes = 0;
-  for (const chunk of chunksMap.values()) {
-    receivedBytes += chunk.length;
-  }
+  for (const c of chunksMap.values()) receivedBytes += c.length;
 
   return (
     <div style={{ maxWidth: 900, margin: '0 auto', padding: '16px 12px', boxSizing: 'border-box' }}>
-      {/* Hidden fallback video element */}
-      <video
-        ref={bgVideoRef}
-        muted
-        playsInline
-        style={{ width: 1, height: 1, opacity: 0, position: 'absolute', pointerEvents: 'none' }}
-      />
 
-      {/* Module Header */}
+      {/* Hidden canvas used for jsQR frame extraction */}
+      <canvas ref={canvasRef} style={{ display: 'none' }} />
+
+      {/* ── Module header ──────────────────────────────────────────────── */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexWrap: 'wrap', gap: 10 }}>
         <div>
-          <Title level={3} style={{ color: '#fff', margin: 0 }}>
-            Receiver Module
-          </Title>
+          <Title level={3} style={{ color: '#fff', margin: 0 }}>Receiver Module</Title>
           <Text style={{ color: '#94a3b8', fontSize: 13 }}>
-            Instant optical QR stream receiver & dynamic chunk matrix
+            jsQR frame-by-frame decode · {isScanning ? '🟢 Scanning' : '⚫ Idle'}
           </Text>
         </div>
 
         <Space wrap>
-          {!isComplete && isScanning && (
-            <Tag color="success" icon={<SyncOutlined spin />} style={{ padding: '6px 14px', borderRadius: 20, fontSize: 13 }}>
-              Camera Scanner Active
-            </Tag>
-          )}
-
           {isComplete && (
-            <Tag color="green" icon={<CheckCircleOutlined />} style={{ padding: '6px 14px', borderRadius: 20, fontSize: 13, fontWeight: 700 }}>
-              Transfer Completed
+            <Tag color="green" icon={<CheckCircleOutlined />}
+              style={{ padding: '6px 14px', borderRadius: 20, fontSize: 13, fontWeight: 700 }}>
+              Transfer Complete
             </Tag>
           )}
-
-          {!isComplete && (
-            <Button
-              type="primary"
-              icon={<CameraOutlined />}
-              onClick={() => setIsModalOpen(true)}
-              style={{ borderRadius: 10 }}
-              id="btn-view-camera-viewfinder"
-            >
-              Viewfinder Modal
-            </Button>
+          {!isComplete && isScanning && (
+            <Tag color="processing" icon={<SyncOutlined spin />}
+              style={{ padding: '6px 14px', borderRadius: 20, fontSize: 13 }}>
+              Camera Active
+            </Tag>
           )}
-
           {sessionId && (
             <Popconfirm
               title="Reset Receiver Session?"
-              description="This will clear all collected chunks for current session."
-              onConfirm={handleResetSession}
+              description="Clears all collected chunks."
+              onConfirm={handleReset}
               okText="Yes, Reset"
               cancelText="Cancel"
             >
-              <Button danger icon={<DeleteOutlined />} style={{ borderRadius: 10 }} id="btn-reset-receiver">
-                Reset Session
+              <Button danger icon={<DeleteOutlined />} style={{ borderRadius: 10 }}>
+                Reset
               </Button>
             </Popconfirm>
           )}
         </Space>
       </div>
 
+      {/* ── Camera error ────────────────────────────────────────────────── */}
       {cameraError && (
         <Alert
           type="error"
           message="Camera Access Error"
           description={cameraError}
           showIcon
-          style={{ marginBottom: 20, borderRadius: 12 }}
-          action={
-            <Button size="small" type="primary" onClick={startBackgroundScanner}>
-              Retry Camera Access
-            </Button>
-          }
+          style={{ marginBottom: 16, borderRadius: 12 }}
+          action={<Button size="small" type="primary" onClick={startCamera}>Retry</Button>}
         />
       )}
 
-      {/* Decoupled Viewfinder Modal */}
-      <ViewfinderModal
-        open={isModalOpen}
-        onClose={() => setIsModalOpen(false)}
-        stream={mediaStream}
-        cameraError={cameraError}
-      />
-
-      {/* COMPLETION BANNER: When complete, Scanner hides and completion banner displays */}
+      {/* ── Completion banner OR live camera feed ───────────────────────── */}
       {isComplete ? (
-        <Card className="glass-card pulse-badge" style={{ marginBottom: 20, textAlign: 'center', padding: 20, borderColor: '#10b981' }}>
+        <Card className="glass-card pulse-badge"
+          style={{ marginBottom: 20, textAlign: 'center', padding: 20, borderColor: '#10b981' }}>
           <Result
             status="success"
-            title={<span style={{ color: '#fff', fontSize: 24, fontWeight: 800 }}>File Stream Complete & Verified!</span>}
-            subTitle={
-              <span style={{ color: '#94a3b8', fontSize: 14 }}>
-                All {totalChunks} chunks ({formatBytes(receivedBytes)}) received cleanly. Click below to decompress and save file to device.
-              </span>
-            }
+            title={<span style={{ color: '#fff', fontSize: 22, fontWeight: 800 }}>
+              All {totalChunks} chunks received!
+            </span>}
+            subTitle={<span style={{ color: '#94a3b8', fontSize: 13 }}>
+              {formatBytes(receivedBytes)} compressed payload · file: <strong style={{ color: '#fff' }}>{fileName}</strong>
+            </span>}
             extra={[
               <Button
+                key="dl"
                 type="primary"
                 size="large"
-                key="download"
                 icon={<DownloadOutlined />}
                 loading={isDownloading}
                 onClick={handleDownload}
                 style={{
-                  borderRadius: 12,
-                  height: 48,
-                  padding: '0 32px',
-                  fontSize: 16,
-                  fontWeight: 700,
+                  borderRadius: 12, height: 48, padding: '0 32px', fontSize: 16, fontWeight: 700,
                   background: 'linear-gradient(135deg, #10b981 0%, #06b6d4 100%)',
-                  border: 'none',
-                  boxShadow: '0 8px 24px rgba(16, 185, 129, 0.4)'
+                  border: 'none', boxShadow: '0 8px 24px rgba(16,185,129,0.4)',
                 }}
-                id="btn-save-file-to-device"
               >
-                Decompress & Save File to Device
-              </Button>
+                Save &ldquo;{fileName}&rdquo; to Device
+              </Button>,
             ]}
           />
         </Card>
       ) : (
-        /* ACTIVE SCANNER UI: Only displays while scanning (Hides on completion as requested!) */
+        /* ── Live camera feed – only shown while scanning ─────────────── */
         <Card className="glass-card" style={{ padding: 12, marginBottom: 20 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
             <Title level={5} style={{ color: '#fff', margin: 0, fontSize: 15 }}>
-              <ScanOutlined style={{ marginRight: 6, color: '#1677ff' }} /> QR Scanner Camera Feed
+              <ScanOutlined style={{ marginRight: 6, color: '#1677ff' }} /> Live Camera Feed
             </Title>
             <Tag color="cyan" style={{ borderRadius: 8 }}>
-              {sessionId ? `Receiving Session: ${sessionId}` : 'Point Camera at Sender QR'}
+              {sessionId ? `Session: ${sessionId}` : 'Point camera at Sender QR'}
             </Tag>
           </div>
 
-          <div
-            style={{
-              position: 'relative',
-              width: '100%',
-              height: 260,
-              background: '#000',
-              borderRadius: 16,
-              overflow: 'hidden',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-          >
+          <div style={{
+            position: 'relative', width: '100%', height: 280,
+            background: '#000', borderRadius: 16, overflow: 'hidden',
+          }}>
             <video
-              ref={inlineVideoRef}
+              ref={videoRef}
               autoPlay
               playsInline
               muted
-              style={{
-                width: '100%',
-                height: '100%',
-                objectFit: 'cover',
-              }}
+              style={{ width: '100%', height: '100%', objectFit: 'cover' }}
             />
-
-            {/* Target Box Overlay */}
+            {/* Viewfinder overlay */}
             <div className="viewfinder-target-box">
               <div className="viewfinder-corner corner-tl" />
               <div className="viewfinder-corner corner-tr" />
@@ -337,18 +341,16 @@ export const ReceiverModule: React.FC = () => {
         </Card>
       )}
 
-      {/* Progress & Transfer Statistics */}
+      {/* ── Progress & stats ────────────────────────────────────────────── */}
       {sessionId && (
         <Card className="glass-card" style={{ marginBottom: 20 }}>
-          {/* Progress Bar */}
           <div style={{ marginBottom: 14 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
               <Text style={{ color: '#94a3b8', fontSize: 13 }}>
                 Session: <code>{sessionId}</code>
+                {fileName && <span style={{ marginLeft: 8, color: '#64748b' }}>· {fileName}</span>}
               </Text>
-              <Text style={{ color: '#fff', fontWeight: 700 }}>
-                {percent}% Completed
-              </Text>
+              <Text style={{ color: '#fff', fontWeight: 700 }}>{percent}%</Text>
             </div>
             <Progress
               percent={percent}
@@ -360,7 +362,7 @@ export const ReceiverModule: React.FC = () => {
           <Row gutter={[12, 12]}>
             <Col xs={24} sm={8}>
               <Statistic
-                title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Unique Acquired Chunks</span>}
+                title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Unique Chunks Acquired</span>}
                 value={receivedCount}
                 suffix={totalChunks > 0 ? `/ ${totalChunks}` : ''}
                 prefix={<AppstoreOutlined style={{ color: '#1677ff' }} />}
@@ -369,7 +371,7 @@ export const ReceiverModule: React.FC = () => {
             </Col>
             <Col xs={24} sm={8}>
               <Statistic
-                title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Streamed Payload</span>}
+                title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Payload Received</span>}
                 value={formatBytes(receivedBytes)}
                 prefix={<FileTextOutlined style={{ color: '#06b6d4' }} />}
                 valueStyle={{ color: '#fff', fontWeight: 700, fontSize: 17 }}
@@ -377,8 +379,9 @@ export const ReceiverModule: React.FC = () => {
             </Col>
             <Col xs={24} sm={8}>
               <Statistic
-                title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Camera Frame Scans</span>}
-                value={totalCameraScans}
+                title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Frames Decoded (Total)</span>}
+                value={totalScans}
+                suffix={uniqueDecodes > 0 ? `(${uniqueDecodes} new)` : ''}
                 prefix={<SyncOutlined style={{ color: '#10b981' }} />}
                 valueStyle={{ color: '#fff', fontWeight: 700, fontSize: 17 }}
               />
@@ -387,17 +390,14 @@ export const ReceiverModule: React.FC = () => {
         </Card>
       )}
 
-      {/* Dynamic Chunk Matrix (Chunk Bucketing UI below Scanner) */}
+      {/* ── Chunk matrix ────────────────────────────────────────────────── */}
       <Card className="glass-card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
           <Title level={5} style={{ color: '#fff', margin: 0, fontSize: 15 }}>
-            No-Scroll Chunk Bucketing Matrix ($N$ = {totalChunks || receivedCount || 0})
+            Chunk Matrix — {totalChunks || receivedCount || 0} total
           </Title>
-          <Tag color="blue" style={{ borderRadius: 8 }}>
-            Fixed 250px Container
-          </Tag>
+          <Tag color="blue" style={{ borderRadius: 8 }}>Fixed height · no scroll</Tag>
         </div>
-
         <ChunkMatrix
           totalChunks={totalChunks || receivedCount}
           acquiredChunks={chunksMap}

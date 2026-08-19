@@ -1,16 +1,19 @@
 import {
+  FirstChunkFrame,
+  DataChunkFrame,
   DirectChunkFrame,
   CompactQRFrame,
   ParsedPayload,
-  LegacyQRFramePayload
+  LegacyQRFramePayload,
 } from '../types/transfer';
 
-/** Default byte size per chunk tuned for instant 1-frame mobile optical acquisition */
-export const DEFAULT_CHUNK_SIZE_BYTES = 350;
+/** Default byte size per chunk – small enough for clean 1-shot mobile decode */
+export const DEFAULT_CHUNK_SIZE_BYTES = 300;
 
-/**
- * Compress an ArrayBuffer using native CompressionStream('gzip')
- */
+// ---------------------------------------------------------------------------
+// Compression / Decompression
+// ---------------------------------------------------------------------------
+
 export async function compressBuffer(buffer: ArrayBuffer): Promise<Uint8Array> {
   if (typeof CompressionStream !== 'undefined') {
     try {
@@ -18,104 +21,91 @@ export async function compressBuffer(buffer: ArrayBuffer): Promise<Uint8Array> {
       const writer = cs.writable.getWriter();
       writer.write(new Uint8Array(buffer) as unknown as BufferSource);
       writer.close();
-      const compressedResponse = new Response(cs.readable);
-      const blob = await compressedResponse.blob();
-      const arrayBuf = await blob.arrayBuffer();
-      const res = new Uint8Array(arrayBuf.byteLength);
-      res.set(new Uint8Array(arrayBuf));
-      return res;
+      const blob = await new Response(cs.readable).blob();
+      const ab = await blob.arrayBuffer();
+      return new Uint8Array(ab);
     } catch (e) {
-      console.warn('GZIP compression fallback:', e);
+      console.warn('GZIP compression fallback – sending uncompressed:', e);
     }
   }
-  const res = new Uint8Array(buffer.byteLength);
-  res.set(new Uint8Array(buffer));
-  return res;
+  return new Uint8Array(buffer);
 }
 
-/**
- * Decompress a GZIP Uint8Array using native DecompressionStream('gzip')
- */
-export async function decompressBuffer(compressedBytes: Uint8Array): Promise<Uint8Array> {
+export async function decompressBuffer(bytes: Uint8Array): Promise<Uint8Array> {
   if (typeof DecompressionStream !== 'undefined') {
     try {
       const ds = new DecompressionStream('gzip');
       const writer = ds.writable.getWriter();
-      writer.write(compressedBytes as unknown as BufferSource);
+      writer.write(bytes as unknown as BufferSource);
       writer.close();
-      const decompressedResponse = new Response(ds.readable);
-      const blob = await decompressedResponse.blob();
-      const arrayBuf = await blob.arrayBuffer();
-      const res = new Uint8Array(arrayBuf.byteLength);
-      res.set(new Uint8Array(arrayBuf));
-      return res;
+      const blob = await new Response(ds.readable).blob();
+      const ab = await blob.arrayBuffer();
+      return new Uint8Array(ab);
     } catch (e) {
-      console.warn('Decompression skipped (uncompressed or raw binary):', e);
+      console.warn('Decompression skipped (raw binary?):', e);
     }
   }
-  const res = new Uint8Array(compressedBytes.byteLength);
-  res.set(new Uint8Array(compressedBytes));
-  return res;
+  return bytes;
 }
 
-/**
- * Calculate adaptive chunk size based on QR container display width (in px)
- */
+// ---------------------------------------------------------------------------
+// Chunk size / QR version helpers
+// ---------------------------------------------------------------------------
+
 export function calculateAdaptiveChunkSize(qrWidthPx: number): number {
-  const computed = Math.floor(qrWidthPx * 1.8);
-  return Math.min(Math.max(computed, 250), 750);
+  // ~1.4 bytes per pixel keeps us in QR version ≤ 10 for fast mobile decode
+  const computed = Math.floor(qrWidthPx * 1.4);
+  return Math.min(Math.max(computed, 200), 600);
 }
 
-/**
- * Estimate QR Version (1 to 40) based on payload string length with Level M EC
- */
 export function estimateQRVersion(payloadLength: number): number {
-  if (payloadLength <= 100) return 4;
-  if (payloadLength <= 250) return 8;
-  if (payloadLength <= 500) return 13;
-  if (payloadLength <= 800) return 18;
-  if (payloadLength <= 1200) return 23;
-  return 28;
+  if (payloadLength <= 100) return 3;
+  if (payloadLength <= 250) return 7;
+  if (payloadLength <= 450) return 11;
+  if (payloadLength <= 700) return 16;
+  if (payloadLength <= 1000) return 20;
+  return 25;
 }
 
-/**
- * Generate a random 8-character alphanumeric Session ID
- */
+// ---------------------------------------------------------------------------
+// Session ID
+// ---------------------------------------------------------------------------
+
 export function generateSessionId(): string {
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  let result = '';
-  const randomValues = new Uint8Array(8);
-  crypto.getRandomValues(randomValues);
-  for (let i = 0; i < 8; i++) {
-    result += chars[randomValues[i] % chars.length];
-  }
-  return result;
+  const rand = new Uint8Array(8);
+  crypto.getRandomValues(rand);
+  return Array.from(rand, (b) => chars[b % chars.length]).join('');
 }
 
-/**
- * Convert Uint8Array to Base64 string safely
- */
+// ---------------------------------------------------------------------------
+// Binary ↔ Base64
+// ---------------------------------------------------------------------------
+
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
+  // Use a chunked approach to avoid call-stack overflow on large arrays
+  const CHUNK = 8192;
   let binary = '';
-  const len = bytes.byteLength;
-  for (let i = 0; i < len; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
   }
   return btoa(binary);
 }
 
-/**
- * Convert Base64 string back to Uint8Array safely
- */
-export function base64ToUint8Array(base64: string): Uint8Array {
-  const binaryString = atob(base64);
-  const len = binaryString.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    bytes[i] = binaryString.charCodeAt(i);
-  }
-  return bytes;
+export function base64ToUint8Array(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 }
+
+// ---------------------------------------------------------------------------
+// Frame slicing
+//
+// Protocol:
+//   seq === 0  → [sid, 0, total, fn, fps, data]   ← carries filename & fps
+//   seq  > 0   → [sid, seq, total, data]            ← compact, no fn/fps
+// ---------------------------------------------------------------------------
 
 export interface PreparedStream {
   dataFrames: DirectChunkFrame[];
@@ -124,15 +114,13 @@ export interface PreparedStream {
   compressedSize: number;
 }
 
-/**
- * Slice compressed file buffer into Direct Stream Frames [sid, seq, total, data]
- */
 export function sliceFileIntoCompactPayloads(
   file: File,
-  originalSize: number,
+  _originalSize: number,
   compressedBytes: Uint8Array,
   sessionId: string,
-  chunkSize: number = DEFAULT_CHUNK_SIZE_BYTES
+  chunkSize: number = DEFAULT_CHUNK_SIZE_BYTES,
+  fps: number = 8,
 ): PreparedStream {
   const compressedSize = compressedBytes.length;
   const totalChunks = Math.ceil(compressedSize / chunkSize) || 1;
@@ -141,110 +129,119 @@ export function sliceFileIntoCompactPayloads(
   for (let seq = 0; seq < totalChunks; seq++) {
     const start = seq * chunkSize;
     const end = Math.min(start + chunkSize, compressedSize);
-    const slice = compressedBytes.subarray(start, end);
-    const base64Data = uint8ArrayToBase64(slice);
+    const b64 = uint8ArrayToBase64(compressedBytes.subarray(start, end));
 
-    // Direct Chunk Payload: [sid, seq, total, data]
-    dataFrames.push([sessionId, seq, totalChunks, base64Data]);
+    if (seq === 0) {
+      // First frame: include filename & fps so receiver can save with correct name
+      const frame: FirstChunkFrame = [sessionId, 0, totalChunks, file.name, fps, b64];
+      dataFrames.push(frame);
+    } else {
+      // Subsequent frames: compact tuple – no fn/fps overhead
+      const frame: DataChunkFrame = [sessionId, seq, totalChunks, b64];
+      dataFrames.push(frame);
+    }
   }
 
-  return {
-    dataFrames,
-    allFrames: dataFrames,
-    originalSize,
-    compressedSize,
-  };
+  return { dataFrames, allFrames: dataFrames, originalSize: _originalSize, compressedSize };
 }
 
-/**
- * Safely parse incoming decoded QR string into a ParsedPayload
- */
+// ---------------------------------------------------------------------------
+// Frame parser
+// ---------------------------------------------------------------------------
+
 export function parseQRFramePayload(rawText: string): ParsedPayload | null {
   try {
     const parsed = JSON.parse(rawText);
-
-    // Direct Stream Array Tuple: ["sid", seq, total, "base64Data"]
-    if (Array.isArray(parsed) && parsed.length >= 4) {
-      const sid = String(parsed[0]);
-      const seq = Number(parsed[1]);
-      const total = Number(parsed[2]);
-      const data = String(parsed[3]);
-
-      if (typeof sid === 'string' && !isNaN(seq) && !isNaN(total) && data) {
-        return { sid, seq, total, data };
+    if (!Array.isArray(parsed)) {
+      // Legacy JSON object fallback
+      if (parsed && typeof parsed === 'object') {
+        const leg = parsed as LegacyQRFramePayload;
+        if (typeof leg.seq === 'number' && typeof leg.data === 'string') {
+          return { sid: leg.sid || 'session', seq: leg.seq, total: leg.total || 1, fn: leg.fn || '', fps: 0, data: leg.data };
+        }
       }
+      return null;
     }
 
-    // Fallback: Legacy JSON Object Payload
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const legacy = parsed as LegacyQRFramePayload;
-      if (typeof legacy.seq === 'number' && typeof legacy.data === 'string') {
-        return {
-          sid: legacy.sid || 'session',
-          seq: legacy.seq,
-          total: legacy.total || 1,
-          data: legacy.data,
-        };
-      }
+    if (parsed.length >= 6) {
+      // First-frame format: [sid, 0, total, fn, fps, data]
+      return {
+        sid:   String(parsed[0]),
+        seq:   Number(parsed[1]),
+        total: Number(parsed[2]),
+        fn:    String(parsed[3]),
+        fps:   Number(parsed[4]) || 0,
+        data:  String(parsed[5]),
+      };
+    }
+
+    if (parsed.length >= 4) {
+      // Compact format: [sid, seq, total, data]
+      return {
+        sid:   String(parsed[0]),
+        seq:   Number(parsed[1]),
+        total: Number(parsed[2]),
+        fn:    '',   // not present in compact frame
+        fps:   0,
+        data:  String(parsed[3]),
+      };
     }
   } catch {
-    // Decoding error or non-JSON frame
+    /* ignore non-JSON noise */
   }
   return null;
 }
 
-/**
- * Reassemble ordered map of compressed chunks, decompress, and trigger browser download
- */
+// ---------------------------------------------------------------------------
+// Download helper
+// ---------------------------------------------------------------------------
+
 export async function downloadReassembledFile(
   chunksMap: Map<number, Uint8Array>,
-  fileName: string = 'airgap_received_file',
-  mimeType: string = 'application/octet-stream'
+  fileName: string,
+  mimeType: string = 'application/octet-stream',
 ): Promise<void> {
-  const sortedSeqKeys = Array.from(chunksMap.keys()).sort((a, b) => a - b);
-  
-  let totalLength = 0;
-  for (const key of sortedSeqKeys) {
-    totalLength += chunksMap.get(key)!.length;
-  }
-  
-  const combinedCompressed = new Uint8Array(totalLength);
+  const keys = Array.from(chunksMap.keys()).sort((a, b) => a - b);
+
+  let totalLen = 0;
+  for (const k of keys) totalLen += chunksMap.get(k)!.length;
+
+  const combined = new Uint8Array(totalLen);
   let offset = 0;
-  for (const key of sortedSeqKeys) {
-    const chunk = chunksMap.get(key)!;
-    combinedCompressed.set(chunk, offset);
+  for (const k of keys) {
+    const chunk = chunksMap.get(k)!;
+    combined.set(chunk, offset);
     offset += chunk.length;
   }
 
-  // Decompress GZIP buffer
-  const decompressedBytes = await decompressBuffer(combinedCompressed);
+  const decompressed = await decompressBuffer(combined);
 
-  const arrayBuf = (decompressedBytes.buffer as ArrayBuffer).slice(
-    decompressedBytes.byteOffset,
-    decompressedBytes.byteOffset + decompressedBytes.byteLength
+  // Slice to get a plain ArrayBuffer (not SharedArrayBuffer)
+  const ab = decompressed.buffer.slice(
+    decompressed.byteOffset,
+    decompressed.byteOffset + decompressed.byteLength,
   ) as ArrayBuffer;
 
-  const blob = new Blob([arrayBuf], { type: mimeType });
+  const blob = new Blob([ab], { type: mimeType });
   const url = URL.createObjectURL(blob);
-  
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = fileName;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
+
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;   // exact original filename with extension
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 15_000);
 }
 
-/**
- * Format bytes into human-readable strings (KB, MB, GB)
- */
-export function formatBytes(bytes: number, decimals: number = 2): string {
-  if (bytes === 0) return '0 Bytes';
+// ---------------------------------------------------------------------------
+// Formatting
+// ---------------------------------------------------------------------------
+
+export function formatBytes(bytes: number, decimals = 2): string {
+  if (bytes === 0) return '0 B';
   const k = 1024;
-  const dm = decimals < 0 ? 0 : decimals;
-  const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
+  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
   const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
+  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(Math.max(0, decimals)))} ${sizes[i]}`;
 }

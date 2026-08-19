@@ -1,11 +1,15 @@
 /**
- * Direct Stream Payload Protocol Type
- * 
- * Each chunk frame contains: [sid, seq, total, data]
- * Zero separate meta-scan step needed!
+ * Direct Stream Payload Protocol
+ *
+ * FIRST chunk frame  (seq === 0): [sid, 0,   total, fn,   fps, data]
+ * All other frames   (seq  >  0): [sid, seq, total, data]
+ *
+ * Omitting fn+fps from non-first frames saves ~20-50 bytes each.
  */
-export type DirectChunkFrame = [string, number, number, string];
-export type CompactQRFrame = DirectChunkFrame;
+export type FirstChunkFrame = [string, 0, number, string, number, string];
+export type DataChunkFrame  = [string, number, number, string];
+export type DirectChunkFrame = FirstChunkFrame | DataChunkFrame;
+export type CompactQRFrame   = DirectChunkFrame;
 
 export interface LegacyQRFramePayload {
   sid?: string;
@@ -20,6 +24,8 @@ export type ParsedPayload = {
   sid: string;
   seq: number;
   total: number;
+  fn: string;   // empty string when not present (non-first frames)
+  fps: number;  // 0 when not present
   data: string;
 };
 

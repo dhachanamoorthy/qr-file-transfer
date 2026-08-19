@@ -78,13 +78,14 @@ export const SenderModule: React.FC = () => {
       const compressedBytes = await compressBuffer(buffer);
       const sid = generateSessionId();
 
-      // 2. Direct Chunk Payload Slicing [sid, seq, total, data]
+      // 2. Direct Chunk Payload Slicing: first frame carries fn+fps, rest are compact
       const prepared = sliceFileIntoCompactPayloads(
         selectedFile,
         selectedFile.size,
         compressedBytes,
         sid,
-        chunkSize
+        chunkSize,
+        fps
       );
 
       const ratio = Math.max(0, Math.round((1 - compressedBytes.length / selectedFile.size) * 100));
