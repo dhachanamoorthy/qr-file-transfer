@@ -4,18 +4,13 @@ import {
   Tag, Statistic, Alert, Popconfirm, Result,
 } from 'antd';
 import {
-  SyncOutlined,
-  DownloadOutlined,
-  DeleteOutlined,
-  FileTextOutlined,
-  AppstoreOutlined,
-  ScanOutlined,
-  CheckCircleOutlined,
+  SyncOutlined, DownloadOutlined, DeleteOutlined,
+  FileTextOutlined, AppstoreOutlined, ScanOutlined, CheckCircleOutlined,
 } from '@ant-design/icons';
 import jsQR from 'jsqr';
 import {
   parseQRFramePayload,
-  base64ToUint8Array,
+  decodeChunkData,
   downloadReassembledFile,
   formatBytes,
 } from '../utils/chunker';
@@ -23,8 +18,11 @@ import { ChunkMatrix } from './ChunkMatrix';
 
 const { Title, Text } = Typography;
 
+// jsQR decode resolution cap — ~9× faster than full 1080p, still reliable for v1-20
+const DECODE_W = 640;
+
 export const ReceiverModule: React.FC = () => {
-  // ── Transfer state ──────────────────────────────────────────────────────
+  // ── Transfer state ───────────────────────────────────────────────────────
   const [sessionId, setSessionId]     = useState<string | null>(null);
   const [fileName, setFileName]       = useState<string>('received_file');
   const [totalChunks, setTotalChunks] = useState<number>(0);
@@ -32,122 +30,138 @@ export const ReceiverModule: React.FC = () => {
   const [isComplete, setIsComplete]   = useState<boolean>(false);
   const [isDownloading, setIsDownloading] = useState<boolean>(false);
 
-  // ── Optical performance ─────────────────────────────────────────────────
-  const [totalScans, setTotalScans]     = useState<number>(0); // every decoded frame
-  const [uniqueDecodes, setUniqueDecodes] = useState<number>(0); // new chunks only
+  // ── Optical performance counters ─────────────────────────────────────────
+  const [totalScans, setTotalScans]       = useState<number>(0);
+  const [uniqueDecodes, setUniqueDecodes] = useState<number>(0);
 
-  // ── Camera state ────────────────────────────────────────────────────────
+  // ── Camera state ─────────────────────────────────────────────────────────
   const [isScanning, setIsScanning]   = useState<boolean>(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
 
-  // ── Refs ────────────────────────────────────────────────────────────────
+  // ── Refs ─────────────────────────────────────────────────────────────────
   const videoRef    = useRef<HTMLVideoElement>(null);
   const canvasRef   = useRef<HTMLCanvasElement>(null);
+  const ctxRef      = useRef<CanvasRenderingContext2D | null>(null); // cached context
   const rafRef      = useRef<number | null>(null);
   const streamRef   = useRef<MediaStream | null>(null);
-  // Keep a ref-copy of chunksMap so the rAF loop can read it without a stale closure
+
+  // Ref-copies of mutable state so rAF closure never goes stale
   const chunksRef   = useRef<Map<number, Uint8Array>>(new Map());
+  const sessionRef  = useRef<string | null>(null);
   const completeRef = useRef<boolean>(false);
 
-  // Sync ref whenever state changes
-  useEffect(() => { chunksRef.current = chunksMap; }, [chunksMap]);
+  useEffect(() => { chunksRef.current  = chunksMap;   }, [chunksMap]);
+  useEffect(() => { sessionRef.current = sessionId;   }, [sessionId]);
   useEffect(() => { completeRef.current = isComplete; }, [isComplete]);
 
-  // ── jsQR decode loop (runs on every camera frame via rAF) ───────────────
+  // ── jsQR decode loop ─────────────────────────────────────────────────────
+  //
+  // Runs on EVERY camera frame via requestAnimationFrame.
+  // Canvas is scaled to max DECODE_W px wide → ~9× faster than 1080p decode.
+  // Context is created once and cached to avoid repeated getContext() overhead.
+  //
   const tickDecode = useCallback(() => {
-    if (completeRef.current) return; // stop when done
+    if (completeRef.current) return;
 
     const video  = videoRef.current;
     const canvas = canvasRef.current;
-    if (!video || !canvas || video.readyState < 2) {
+
+    if (!video || !canvas || video.readyState < HTMLMediaElement.HAVE_ENOUGH_DATA) {
       rafRef.current = requestAnimationFrame(tickDecode);
       return;
     }
 
-    const w = video.videoWidth;
-    const h = video.videoHeight;
-    if (w === 0 || h === 0) {
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (vw === 0 || vh === 0) {
       rafRef.current = requestAnimationFrame(tickDecode);
       return;
     }
 
-    canvas.width  = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    // Downscale to max DECODE_W — only resize canvas when dimensions change
+    const scale = Math.min(1, DECODE_W / vw);
+    const dw = Math.round(vw * scale);
+    const dh = Math.round(vh * scale);
+
+    if (canvas.width !== dw || canvas.height !== dh) {
+      canvas.width  = dw;
+      canvas.height = dh;
+      ctxRef.current = canvas.getContext('2d', { willReadFrequently: true });
+    }
+
+    const ctx = ctxRef.current;
     if (!ctx) { rafRef.current = requestAnimationFrame(tickDecode); return; }
 
-    ctx.drawImage(video, 0, 0, w, h);
-    const imageData = ctx.getImageData(0, 0, w, h);
-    const code = jsQR(imageData.data, w, h, { inversionAttempts: 'dontInvert' });
+    ctx.drawImage(video, 0, 0, dw, dh);
+    const imageData = ctx.getImageData(0, 0, dw, dh);
 
-    if (code) {
+    // inversionAttempts:'dontInvert' — QR is black-on-white, saves ~50% jsQR work
+    const code = jsQR(imageData.data, dw, dh, { inversionAttempts: 'dontInvert' });
+
+    if (code?.data) {
       setTotalScans((n) => n + 1);
       const parsed = parseQRFramePayload(code.data);
+
       if (parsed) {
-        // ── Session management ────────────────────────────────────────────
-        const currentMap = chunksRef.current;
-        const sid = parsed.sid;
+        const { sid, seq, total, fn, data } = parsed;
 
-        // If a brand-new session arrives, reset everything
-        setSessionId((prev) => {
-          if (prev && prev !== sid) {
-            // new session → reset
-            chunksRef.current = new Map();
-            setChunksMap(new Map());
-            setTotalChunks(0);
-            setFileName('received_file');
-            setTotalScans(0);
-            setUniqueDecodes(0);
-            completeRef.current = false;
-            setIsComplete(false);
-          }
-          return sid;
-        });
-
-        // ── Store filename from first frame ───────────────────────────────
-        if (parsed.fn) {
-          setFileName(parsed.fn);
+        // Session change? Reset state atomically via refs first
+        if (sessionRef.current && sessionRef.current !== sid) {
+          sessionRef.current  = sid;
+          chunksRef.current   = new Map();
+          completeRef.current = false;
+          setSessionId(sid);
+          setChunksMap(new Map());
+          setTotalChunks(0);
+          setFileName('received_file');
+          setIsComplete(false);
+          setTotalScans(0);
+          setUniqueDecodes(0);
+        } else if (!sessionRef.current) {
+          sessionRef.current = sid;
+          setSessionId(sid);
         }
 
-        setTotalChunks(parsed.total);
+        // Capture filename from first frame
+        if (fn) setFileName(fn);
+        setTotalChunks(total);
 
-        // ── Only store new chunks ─────────────────────────────────────────
-        if (!currentMap.has(parsed.seq)) {
-          const byteChunk = base64ToUint8Array(parsed.data);
-          const updatedMap = new Map(currentMap);
-          updatedMap.set(parsed.seq, byteChunk);
-          chunksRef.current = updatedMap;
-          setChunksMap(updatedMap);
+        // Store new chunk only (ignore duplicates without Map copy)
+        if (!chunksRef.current.has(seq)) {
+          const bytes = decodeChunkData(parsed); // handles both base45 & base64
+          const updated = new Map(chunksRef.current);
+          updated.set(seq, bytes);
+          chunksRef.current = updated;
+          setChunksMap(updated);
           setUniqueDecodes((n) => n + 1);
 
-          if (updatedMap.size === parsed.total && parsed.total > 0) {
+          if (updated.size === total && total > 0) {
             completeRef.current = true;
             setIsComplete(true);
             stopCamera();
-            return; // no more rAF after completion
+            return; // done — no more rAF
           }
         }
       }
     }
 
     rafRef.current = requestAnimationFrame(tickDecode);
-  }, []); // intentionally empty deps – all mutable state via refs
+  }, []); // empty deps — all state accessed via refs
 
-  // ── Camera start / stop ─────────────────────────────────────────────────
+  // ── Camera start / stop ──────────────────────────────────────────────────
   const startCamera = useCallback(async () => {
     setCameraError(null);
     setIsScanning(false);
 
     if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraError('Camera requires HTTPS or localhost.');
+      setCameraError('Camera requires HTTPS or localhost (secure context).');
       return;
     }
 
     try {
-      // Prefer rear camera; ask for highest available resolution
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
-          facingMode: { ideal: 'environment' },
+          facingMode: { ideal: 'environment' }, // prefer rear camera
           width:  { ideal: 1920 },
           height: { ideal: 1080 },
         },
@@ -155,40 +169,37 @@ export const ReceiverModule: React.FC = () => {
       });
 
       streamRef.current = stream;
+
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
-        await videoRef.current.play().catch(() => {});
+        try { await videoRef.current.play(); } catch { /* autoPlay handles it */ }
       }
+
       setIsScanning(true);
       rafRef.current = requestAnimationFrame(tickDecode);
     } catch (err: any) {
       console.error('Camera error:', err);
-      setCameraError(err?.message || 'Unable to access camera.');
+      setCameraError(err?.message ?? 'Unable to access camera.');
     }
   }, [tickDecode]);
 
   const stopCamera = useCallback(() => {
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-    }
+    if (rafRef.current !== null) { cancelAnimationFrame(rafRef.current); rafRef.current = null; }
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    streamRef.current = null;
     if (videoRef.current) videoRef.current.srcObject = null;
     setIsScanning(false);
   }, []);
 
-  // Start camera on mount; stop on unmount
+  // Auto-start camera on mount
   useEffect(() => {
     startCamera();
     return () => stopCamera();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ── Download ────────────────────────────────────────────────────────────
+  // ── Download ─────────────────────────────────────────────────────────────
   const handleDownload = async () => {
-    if (chunksMap.size === 0) return;
+    if (!chunksMap.size) return;
     setIsDownloading(true);
     try {
       await downloadReassembledFile(chunksMap, fileName);
@@ -197,40 +208,43 @@ export const ReceiverModule: React.FC = () => {
     }
   };
 
-  // ── Reset ───────────────────────────────────────────────────────────────
+  // ── Reset ─────────────────────────────────────────────────────────────────
   const handleReset = () => {
     stopCamera();
+    const fresh = new Map<number, Uint8Array>();
+    chunksRef.current   = fresh;
+    sessionRef.current  = null;
+    completeRef.current = false;
     setSessionId(null);
     setFileName('received_file');
     setTotalChunks(0);
-    const fresh = new Map<number, Uint8Array>();
-    chunksRef.current = fresh;
     setChunksMap(fresh);
     setIsComplete(false);
-    completeRef.current = false;
     setTotalScans(0);
     setUniqueDecodes(0);
     startCamera();
   };
 
-  // ── Derived values ───────────────────────────────────────────────────────
+  // ── Derived values ────────────────────────────────────────────────────────
   const receivedCount = chunksMap.size;
   const percent = totalChunks > 0 ? Math.round((receivedCount / totalChunks) * 100) : 0;
+  const hitRate = totalScans > 0 ? Math.round((uniqueDecodes / totalScans) * 100) : 0;
+
   let receivedBytes = 0;
   for (const c of chunksMap.values()) receivedBytes += c.length;
 
   return (
     <div style={{ maxWidth: 900, margin: '0 auto', padding: '16px 12px', boxSizing: 'border-box' }}>
 
-      {/* Hidden canvas used for jsQR frame extraction */}
+      {/* Hidden canvas — jsQR reads from this, NOT the video element directly */}
       <canvas ref={canvasRef} style={{ display: 'none' }} />
 
-      {/* ── Module header ──────────────────────────────────────────────── */}
+      {/* ── Header ──────────────────────────────────────────────────────── */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexWrap: 'wrap', gap: 10 }}>
         <div>
           <Title level={3} style={{ color: '#fff', margin: 0 }}>Receiver Module</Title>
           <Text style={{ color: '#94a3b8', fontSize: 13 }}>
-            jsQR frame-by-frame decode · {isScanning ? '🟢 Scanning' : '⚫ Idle'}
+            jsQR · 640px canvas · Base45 alphanumeric · EC=L
           </Text>
         </div>
 
@@ -244,30 +258,27 @@ export const ReceiverModule: React.FC = () => {
           {!isComplete && isScanning && (
             <Tag color="processing" icon={<SyncOutlined spin />}
               style={{ padding: '6px 14px', borderRadius: 20, fontSize: 13 }}>
-              Camera Active
+              Scanning Active
             </Tag>
           )}
           {sessionId && (
             <Popconfirm
-              title="Reset Receiver Session?"
+              title="Reset session?"
               description="Clears all collected chunks."
               onConfirm={handleReset}
-              okText="Yes, Reset"
+              okText="Reset"
               cancelText="Cancel"
             >
-              <Button danger icon={<DeleteOutlined />} style={{ borderRadius: 10 }}>
-                Reset
-              </Button>
+              <Button danger icon={<DeleteOutlined />} style={{ borderRadius: 10 }}>Reset</Button>
             </Popconfirm>
           )}
         </Space>
       </div>
 
-      {/* ── Camera error ────────────────────────────────────────────────── */}
       {cameraError && (
         <Alert
           type="error"
-          message="Camera Access Error"
+          message="Camera Error"
           description={cameraError}
           showIcon
           style={{ marginBottom: 16, borderRadius: 12 }}
@@ -275,7 +286,7 @@ export const ReceiverModule: React.FC = () => {
         />
       )}
 
-      {/* ── Completion banner OR live camera feed ───────────────────────── */}
+      {/* ── Completion banner OR live camera feed ────────────────────────── */}
       {isComplete ? (
         <Card className="glass-card pulse-badge"
           style={{ marginBottom: 20, textAlign: 'center', padding: 20, borderColor: '#10b981' }}>
@@ -285,7 +296,11 @@ export const ReceiverModule: React.FC = () => {
               All {totalChunks} chunks received!
             </span>}
             subTitle={<span style={{ color: '#94a3b8', fontSize: 13 }}>
-              {formatBytes(receivedBytes)} compressed payload · file: <strong style={{ color: '#fff' }}>{fileName}</strong>
+              {formatBytes(receivedBytes)} compressed · file: <strong style={{ color: '#fff' }}>{fileName}</strong>
+              <br />
+              <span style={{ color: '#64748b', fontSize: 11 }}>
+                Hit rate: {hitRate}% ({uniqueDecodes} new / {totalScans} scanned)
+              </span>
             </span>}
             extra={[
               <Button
@@ -301,21 +316,28 @@ export const ReceiverModule: React.FC = () => {
                   border: 'none', boxShadow: '0 8px 24px rgba(16,185,129,0.4)',
                 }}
               >
-                Save &ldquo;{fileName}&rdquo; to Device
+                Save &ldquo;{fileName}&rdquo;
               </Button>,
             ]}
           />
         </Card>
       ) : (
-        /* ── Live camera feed – only shown while scanning ─────────────── */
+        /* ── Live camera feed (hides automatically on completion) ────────── */
         <Card className="glass-card" style={{ padding: 12, marginBottom: 20 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
             <Title level={5} style={{ color: '#fff', margin: 0, fontSize: 15 }}>
-              <ScanOutlined style={{ marginRight: 6, color: '#1677ff' }} /> Live Camera Feed
+              <ScanOutlined style={{ marginRight: 6, color: '#1677ff' }} /> Camera — Live Decode
             </Title>
-            <Tag color="cyan" style={{ borderRadius: 8 }}>
-              {sessionId ? `Session: ${sessionId}` : 'Point camera at Sender QR'}
-            </Tag>
+            <Space size={6}>
+              {totalScans > 0 && (
+                <Tag color={hitRate >= 50 ? 'success' : 'warning'} style={{ borderRadius: 8 }}>
+                  {hitRate}% hit rate
+                </Tag>
+              )}
+              <Tag color="cyan" style={{ borderRadius: 8 }}>
+                {sessionId ? `Session: ${sessionId}` : 'Point camera at Sender QR'}
+              </Tag>
+            </Space>
           </div>
 
           <div style={{
@@ -329,7 +351,6 @@ export const ReceiverModule: React.FC = () => {
               muted
               style={{ width: '100%', height: '100%', objectFit: 'cover' }}
             />
-            {/* Viewfinder overlay */}
             <div className="viewfinder-target-box">
               <div className="viewfinder-corner corner-tl" />
               <div className="viewfinder-corner corner-tr" />
@@ -341,13 +362,13 @@ export const ReceiverModule: React.FC = () => {
         </Card>
       )}
 
-      {/* ── Progress & stats ────────────────────────────────────────────── */}
+      {/* ── Progress & stats ─────────────────────────────────────────────── */}
       {sessionId && (
         <Card className="glass-card" style={{ marginBottom: 20 }}>
-          <div style={{ marginBottom: 14 }}>
+          <div style={{ marginBottom: 12 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
               <Text style={{ color: '#94a3b8', fontSize: 13 }}>
-                Session: <code>{sessionId}</code>
+                Session <code>{sessionId}</code>
                 {fileName && <span style={{ marginLeft: 8, color: '#64748b' }}>· {fileName}</span>}
               </Text>
               <Text style={{ color: '#fff', fontWeight: 700 }}>{percent}%</Text>
@@ -360,43 +381,50 @@ export const ReceiverModule: React.FC = () => {
           </div>
 
           <Row gutter={[12, 12]}>
-            <Col xs={24} sm={8}>
+            <Col xs={12} sm={6}>
               <Statistic
-                title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Unique Chunks Acquired</span>}
+                title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Chunks</span>}
                 value={receivedCount}
                 suffix={totalChunks > 0 ? `/ ${totalChunks}` : ''}
                 prefix={<AppstoreOutlined style={{ color: '#1677ff' }} />}
-                valueStyle={{ color: '#fff', fontWeight: 700, fontSize: 17 }}
+                valueStyle={{ color: '#fff', fontWeight: 700, fontSize: 16 }}
               />
             </Col>
-            <Col xs={24} sm={8}>
+            <Col xs={12} sm={6}>
               <Statistic
-                title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Payload Received</span>}
+                title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Received</span>}
                 value={formatBytes(receivedBytes)}
                 prefix={<FileTextOutlined style={{ color: '#06b6d4' }} />}
-                valueStyle={{ color: '#fff', fontWeight: 700, fontSize: 17 }}
+                valueStyle={{ color: '#fff', fontWeight: 700, fontSize: 16 }}
               />
             </Col>
-            <Col xs={24} sm={8}>
+            <Col xs={12} sm={6}>
               <Statistic
-                title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Frames Decoded (Total)</span>}
-                value={totalScans}
-                suffix={uniqueDecodes > 0 ? `(${uniqueDecodes} new)` : ''}
+                title={<span style={{ color: '#94a3b8', fontSize: 11 }}>New Decodes</span>}
+                value={uniqueDecodes}
                 prefix={<SyncOutlined style={{ color: '#10b981' }} />}
-                valueStyle={{ color: '#fff', fontWeight: 700, fontSize: 17 }}
+                valueStyle={{ color: '#fff', fontWeight: 700, fontSize: 16 }}
+              />
+            </Col>
+            <Col xs={12} sm={6}>
+              <Statistic
+                title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Hit Rate</span>}
+                value={hitRate}
+                suffix="%"
+                valueStyle={{ color: hitRate >= 50 ? '#10b981' : '#f59e0b', fontWeight: 700, fontSize: 16 }}
               />
             </Col>
           </Row>
         </Card>
       )}
 
-      {/* ── Chunk matrix ────────────────────────────────────────────────── */}
+      {/* ── Chunk matrix ─────────────────────────────────────────────────── */}
       <Card className="glass-card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
           <Title level={5} style={{ color: '#fff', margin: 0, fontSize: 15 }}>
-            Chunk Matrix — {totalChunks || receivedCount || 0} total
+            Chunk Matrix — {totalChunks || receivedCount || 0} chunks
           </Title>
-          <Tag color="blue" style={{ borderRadius: 8 }}>Fixed height · no scroll</Tag>
+          <Tag color="blue" style={{ borderRadius: 8 }}>Fixed · no scroll</Tag>
         </div>
         <ChunkMatrix
           totalChunks={totalChunks || receivedCount}
