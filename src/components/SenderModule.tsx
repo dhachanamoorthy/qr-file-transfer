@@ -1,161 +1,186 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Card, Upload, Button, Slider, Progress, Space, Typography, Row, Col, Tag, Statistic, Tooltip, Switch } from 'antd';
+import { Card, Upload, Button, Slider, Space, Typography, Row, Col, Tag, Statistic, Segmented, Alert } from 'antd';
 import {
   InboxOutlined, PlayCircleOutlined, PauseCircleOutlined, ReloadOutlined,
-  FileOutlined, ClockCircleOutlined, AppstoreOutlined, ThunderboltOutlined,
-  SettingOutlined, InfoCircleOutlined, ExpandOutlined, CompressOutlined,
+  FileOutlined, SettingOutlined, FullscreenOutlined,
 } from '@ant-design/icons';
-import { QRCodeSVG } from 'qrcode.react';
-import { DirectChunkFrame, FileMetadata } from '../types/transfer';
+import { FountainEncoder } from '../utils/fountain';
 import {
-  sliceFileIntoCompactPayloads,
-  serializeFrame,
-  generateSessionId,
-  formatBytes,
-  calculateAdaptiveChunkSize,
-  estimateQRVersion,
-  compressBuffer,
-  DEFAULT_CHUNK_SIZE_BYTES,
-} from '../utils/chunker';
+  DENSITY_PRESETS, Density, MAX_PAYLOAD_BYTES,
+  encodeFrame, packPayload, randomSessionId,
+} from '../utils/protocol';
+import { renderQr } from '../utils/qr';
+import { formatBytes } from '../utils/format';
 
 const { Title, Text } = Typography;
 const { Dragger } = Upload;
 
+interface Prepared {
+  file: File;
+  payload: Uint8Array;
+}
+
+interface Stream {
+  sessionId: number;
+  payloadLength: number;
+  encoder: FountainEncoder;
+}
+
 export const SenderModule: React.FC = () => {
-  const [file, setFile]               = useState<File | null>(null);
-  const [allFrames, setAllFrames]     = useState<DirectChunkFrame[]>([]);
-  const [metadata, setMetadata]       = useState<FileMetadata | null>(null);
-  const [frameIdx, setFrameIdx]       = useState<number>(0);
-  const [isPlaying, setIsPlaying]     = useState<boolean>(false);
-  const [isCompressing, setIsCompressing] = useState<boolean>(false);
-  const [isBlinking, setIsBlinking]   = useState<boolean>(false); // inter-frame white flash
-  const [fps, setFps]                 = useState<number>(5);      // default 5 FPS
+  const [prepared, setPrepared]   = useState<Prepared | null>(null);
+  const [stream, setStream]       = useState<Stream | null>(null);
+  const [density, setDensity]     = useState<Density>('fast');
+  const [fps, setFps]             = useState<number>(12);
+  const [isPlaying, setIsPlaying] = useState<boolean>(true);
+  const [isPreparing, setIsPreparing] = useState<boolean>(false);
+  const [error, setError]         = useState<string | null>(null);
+  const [framesSent, setFramesSent] = useState<number>(0);
 
-  // Responsive QR size
-  const [qrSize, setQrSize]           = useState<number>(320);
-  const [isAutoChunk, setIsAutoChunk] = useState<boolean>(true);
-  const [manualChunk, setManualChunk] = useState<number>(DEFAULT_CHUNK_SIZE_BYTES);
+  const stageRef  = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const frameRef  = useRef<number>(0);   // position in the endless symbol stream
+  const requestRef = useRef<number>(0);  // discards results of superseded file picks
 
-  const intervalRef  = useRef<number | null>(null);
-  const blinkRef     = useRef<number | null>(null);
-
-  const activeChunkSize = isAutoChunk ? calculateAdaptiveChunkSize(qrSize) : manualChunk;
-
-  // ── Responsive QR size ────────────────────────────────────────────────────
-  const updateQrSize = useCallback(() => {
-    const w = window.innerWidth;
-    setQrSize(Math.max(220, Math.min(Math.floor(w * 0.72), 400)));
-  }, []);
-
-  useEffect(() => {
-    updateQrSize();
-    window.addEventListener('resize', updateQrSize);
-    return () => window.removeEventListener('resize', updateQrSize);
-  }, [updateQrSize]);
-
-  // ── File processing ───────────────────────────────────────────────────────
-  const processFile = useCallback(async (selectedFile: File, chunkSize: number, currentFps: number) => {
-    setIsCompressing(true);
-    setIsPlaying(false);
-    const reader = new FileReader();
-    reader.onload = async (e) => {
-      const buffer = e.target?.result as ArrayBuffer;
-      if (!buffer) { setIsCompressing(false); return; }
-
-      const compressedBytes = await compressBuffer(buffer);
-      const sid = generateSessionId();
-
-      const prepared = sliceFileIntoCompactPayloads(
-        selectedFile, selectedFile.size, compressedBytes, sid, chunkSize, currentFps,
-      );
-
-      const ratio = Math.max(0, Math.round((1 - compressedBytes.length / selectedFile.size) * 100));
-
-      setFile(selectedFile);
-      setAllFrames(prepared.allFrames);
-      setFrameIdx(0);
+  // ── Prepare ───────────────────────────────────────────────────────────────
+  const processFile = async (file: File) => {
+    const request = ++requestRef.current;
+    setError(null);
+    setIsPreparing(true);
+    try {
+      if (file.size > MAX_PAYLOAD_BYTES - 1024) {
+        throw new Error(`File is larger than ${formatBytes(MAX_PAYLOAD_BYTES)}.`);
+      }
+      const data = new Uint8Array(await file.arrayBuffer());
+      const payload = await packPayload(file.name, file.type, data);
+      if (request !== requestRef.current) return;
+      setPrepared({ file, payload });
       setIsPlaying(true);
-      setIsCompressing(false);
-      setMetadata({
-        name: selectedFile.name,
-        originalSize: selectedFile.size,
-        compressedSize: compressedBytes.length,
-        compressionRatio: ratio,
-        type: selectedFile.type || 'application/octet-stream',
-        totalChunks: prepared.dataFrames.length,
-        sessionId: sid,
-        estimatedCycleTimeSec: parseFloat((prepared.allFrames.length / currentFps).toFixed(1)),
-        chunkSizeUsed: chunkSize,
-      });
-    };
-    reader.readAsArrayBuffer(selectedFile);
-  }, []);
-
-  useEffect(() => {
-    if (file) processFile(file, activeChunkSize, fps);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeChunkSize]);
-
-  // ── Streaming loop with inter-frame white blink ───────────────────────────
-  useEffect(() => {
-    if (intervalRef.current) { clearInterval(intervalRef.current); intervalRef.current = null; }
-    if (blinkRef.current)    { clearTimeout(blinkRef.current);     blinkRef.current = null; }
-
-    if (!isPlaying || allFrames.length === 0) return;
-
-    const intervalMs = 1000 / fps;
-    // White blink = 25% of frame time, capped at 70ms. Helps camera acquire next QR cleanly.
-    const blinkMs = Math.min(70, Math.floor(intervalMs * 0.25));
-
-    intervalRef.current = window.setInterval(() => {
-      // 1. Show white blank
-      setIsBlinking(true);
-
-      // 2. After blinkMs, advance frame and clear blink
-      blinkRef.current = window.setTimeout(() => {
-        setIsBlinking(false);
-        setFrameIdx((prev) => (prev + 1) % allFrames.length);
-      }, blinkMs);
-    }, intervalMs);
-
-    return () => {
-      if (intervalRef.current) clearInterval(intervalRef.current);
-      if (blinkRef.current)    clearTimeout(blinkRef.current);
-    };
-  }, [isPlaying, fps, allFrames.length]);
-
-  const handleReset = () => {
-    setIsPlaying(false);
-    setFile(null);
-    setAllFrames([]);
-    setMetadata(null);
-    setFrameIdx(0);
-    setIsBlinking(false);
+    } catch (err) {
+      if (request === requestRef.current) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (request === requestRef.current) setIsPreparing(false);
+    }
   };
 
-  // ── Serialise current frame to the alphanumeric-safe wire string ──────────
-  const currentFrame = allFrames[frameIdx];
-  const wireString   = currentFrame ? serializeFrame(currentFrame) : '';
-  const qrVersion    = wireString ? estimateQRVersion(wireString.length) : 0;
+  useEffect(() => () => { requestRef.current++; }, []);
+
+  // A new session starts only when the file or the density changes
+  useEffect(() => {
+    frameRef.current = 0;
+    setFramesSent(0);
+    if (!prepared) { setStream(null); return; }
+    const sessionId = randomSessionId();
+    setStream({
+      sessionId,
+      payloadLength: prepared.payload.length,
+      encoder: new FountainEncoder(prepared.payload, DENSITY_PRESETS[density], sessionId),
+    });
+  }, [prepared, density]);
+
+  // ── Drawing ───────────────────────────────────────────────────────────────
+
+  /** Size the canvas so every module covers a whole number of device pixels. */
+  const fitCanvas = useCallback(() => {
+    const stage = stageRef.current;
+    const canvas = canvasRef.current;
+    if (!stage || !canvas || !canvas.width) return;
+
+    const isFullscreen = document.fullscreenElement === stage;
+    const available = isFullscreen
+      ? Math.min(window.innerWidth, window.innerHeight)
+      : Math.min(stage.clientWidth, window.innerHeight * 0.68);
+    const dpr = window.devicePixelRatio || 1;
+    const scale = Math.max(1, Math.floor((available * dpr) / canvas.width));
+    const css = `${(scale * canvas.width) / dpr}px`;
+    canvas.style.width = css;
+    canvas.style.height = css;
+  }, []);
+
+  const drawFrame = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !stream) return;
+
+    const { encoder, sessionId, payloadLength } = stream;
+    const { block, esi } = encoder.position(frameRef.current);
+    const { size, rgba } = renderQr(encodeFrame({
+      sessionId, payloadLength, symbolSize: encoder.symbolSize, block, esi,
+      symbol: encoder.symbol(block, esi),
+    }));
+
+    if (canvas.width !== size) {
+      canvas.width = size;
+      canvas.height = size;
+      fitCanvas();
+    }
+    canvas.getContext('2d')!.putImageData(new ImageData(rgba as Uint8ClampedArray<ArrayBuffer>, size, size), 0, 0);
+  }, [stream, fitCanvas]);
+
+  useEffect(() => {
+    window.addEventListener('resize', fitCanvas);
+    document.addEventListener('fullscreenchange', fitCanvas);
+    return () => {
+      window.removeEventListener('resize', fitCanvas);
+      document.removeEventListener('fullscreenchange', fitCanvas);
+    };
+  }, [fitCanvas]);
+
+  // ── Streaming clock ───────────────────────────────────────────────────────
+  useEffect(() => {
+    if (!stream) return;
+    drawFrame();
+    fitCanvas();
+    if (!isPlaying) return;
+
+    const interval = 1000 / fps;
+    let due = performance.now() + interval;
+    let raf = requestAnimationFrame(function tick(now) {
+      if (now >= due - 2) {
+        // Keep the average rate, but don't burst after the tab was hidden
+        due = Math.max(due + interval, now);
+        frameRef.current++;
+        drawFrame();
+      }
+      raf = requestAnimationFrame(tick);
+    });
+    const counter = window.setInterval(() => setFramesSent(frameRef.current + 1), 250);
+
+    return () => {
+      cancelAnimationFrame(raf);
+      clearInterval(counter);
+    };
+  }, [stream, fps, isPlaying, drawFrame, fitCanvas]);
+
+  const handleReset = () => {
+    requestRef.current++;
+    setPrepared(null);
+    setIsPreparing(false);
+    setError(null);
+  };
+
+  const symbols = stream?.encoder.layout.totalSymbols ?? 0;
+  const label = (text: string) => <span style={{ color: '#94a3b8', fontSize: 11 }}>{text}</span>;
+  const value = { color: '#fff', fontSize: 14, fontWeight: 700 };
 
   return (
-    <div style={{ maxWidth: 900, margin: '0 auto', padding: '16px 12px', boxSizing: 'border-box' }}>
+    <div style={{ maxWidth: 1200, margin: '0 auto', padding: '16px 12px' }}>
       <Title level={3} style={{ color: '#fff', marginBottom: 20, textAlign: 'center' }}>
         Sender Module
       </Title>
 
-      {!file ? (
+      {error && <Alert type="error" showIcon message={error} style={{ marginBottom: 16 }} />}
+
+      {!prepared ? (
         <Card className="glass-card" style={{ padding: 16 }}>
-          {isCompressing && (
+          {isPreparing && (
             <div style={{ textAlign: 'center', marginBottom: 16, color: '#06b6d4' }}>
-              ⚙️ Compressing &amp; chunking file…
+              Preparing file…
             </div>
           )}
           <div className="custom-dragger">
             <Dragger
               name="file"
               multiple={false}
-              beforeUpload={(f) => { processFile(f, activeChunkSize, fps); return false; }}
+              beforeUpload={(f) => { processFile(f); return false; }}
               showUploadList={false}
               id="file-uploader-dragger"
             >
@@ -166,217 +191,110 @@ export const SenderModule: React.FC = () => {
                 Click or drag file — streams instantly
               </p>
               <p className="ant-upload-hint" style={{ color: '#94a3b8', fontSize: 12 }}>
-                GZIP compressed · Base45 alphanumeric QR · EC=L
+                Fountain-coded binary QR stream. Best for files up to a few MB.
               </p>
             </Dragger>
           </div>
         </Card>
       ) : (
         <Row gutter={[20, 20]}>
-          {/* ── QR Display ───────────────────────────────────────────────── */}
-          <Col xs={24} md={14}>
-            <Card className="glass-card" style={{ textAlign: 'center', padding: 12 }}>
-              <div style={{ marginBottom: 10, display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
-                <Tag color={isPlaying ? 'processing' : 'warning'} style={{ borderRadius: 12, padding: '4px 10px' }}>
-                  {isBlinking ? '⬜ Frame gap' : isPlaying ? '▶ Streaming' : '⏸ Paused'}
-                </Tag>
-                <Space size={4}>
-                  <Tag color="purple" style={{ borderRadius: 12 }}>
-                    QR v{qrVersion} · Alphanumeric · L
-                  </Tag>
-                  <Tag color="geekblue" style={{ borderRadius: 12 }}>
-                    {metadata?.sessionId}
-                  </Tag>
-                </Space>
-              </div>
-
-              {/* Bright white QR stage — pure white background for max contrast */}
+          <Col xs={24} lg={16}>
+            <Card className="glass-card" styles={{ body: { padding: 12, textAlign: 'center' } }}>
               <div
-                className="qr-stage-container"
+                ref={stageRef}
                 style={{
-                  width: qrSize + 40,
-                  height: qrSize + 40,
-                  background: '#ffffff',
-                  borderRadius: 20,
-                  padding: 20,
-                  boxShadow: '0 16px 48px rgba(255,255,255,0.25), 0 0 0 1px rgba(255,255,255,0.8)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  margin: '0 auto',
-                  transition: 'background 0.05s',
+                  width: '100%', background: '#fff', borderRadius: 8,
+                  display: 'flex', alignItems: 'center', justifyContent: 'center',
                 }}
               >
-                {/* Show pure white during inter-frame blink */}
-                {!isBlinking && wireString && (
-                  <QRCodeSVG
-                    value={wireString}
-                    size={qrSize}
-                    level="L"          // Max data capacity
-                    includeMargin={false} // We handle quiet zone via padding
-                    bgColor="#ffffff"
-                    fgColor="#000000"
-                    style={{ shapeRendering: 'crispEdges', display: 'block' }}
-                  />
-                )}
+                <canvas ref={canvasRef} style={{ display: 'block', imageRendering: 'pixelated' }} />
               </div>
 
-              {/* Progress */}
-              <div style={{ marginTop: 14 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
-                  <Text style={{ color: '#94a3b8', fontSize: 13, fontWeight: 600 }}>
-                    Frame {frameIdx + 1} / {allFrames.length}
-                  </Text>
-                  <Text style={{ color: '#64748b', fontSize: 11 }}>
-                    {wireString.length} chars/frame
-                  </Text>
-                </div>
-                <Progress
-                  percent={parseFloat((((frameIdx + 1) / allFrames.length) * 100).toFixed(1))}
-                  showInfo={false}
-                  strokeColor={{ '0%': '#1677ff', '100%': '#06b6d4' }}
-                />
-              </div>
-
-              {/* Controls */}
-              <Space size="middle" style={{ marginTop: 18, flexWrap: 'wrap', justifyContent: 'center' }}>
+              <Space size="middle" wrap style={{ marginTop: 14, justifyContent: 'center' }}>
                 <Button
                   type="primary" size="large"
                   icon={isPlaying ? <PauseCircleOutlined /> : <PlayCircleOutlined />}
                   onClick={() => setIsPlaying(!isPlaying)}
-                  style={{ borderRadius: 10, minWidth: 130 }}
                 >
                   {isPlaying ? 'Pause' : 'Resume'}
                 </Button>
-                <Button
-                  danger size="large"
-                  icon={<ReloadOutlined />}
-                  onClick={handleReset}
-                  style={{ borderRadius: 10 }}
-                >
+                {document.fullscreenEnabled && (
+                  <Button
+                    size="large"
+                    icon={<FullscreenOutlined />}
+                    onClick={() => stageRef.current?.requestFullscreen()}
+                  >
+                    Fullscreen
+                  </Button>
+                )}
+                <Button danger size="large" icon={<ReloadOutlined />} onClick={handleReset}>
                   Change File
                 </Button>
               </Space>
             </Card>
           </Col>
 
-          {/* ── Metadata + Controls ──────────────────────────────────────── */}
-          <Col xs={24} md={10}>
+          <Col xs={24} lg={8}>
             <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-              {/* File info */}
               <Card className="glass-card">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-                  <Title level={5} style={{ color: '#fff', margin: 0, fontSize: 15 }}>
-                    <FileOutlined style={{ marginRight: 6, color: '#1677ff' }} /> File &amp; Stream Info
-                  </Title>
-                  {metadata && metadata.compressionRatio > 0 && (
-                    <Tag color="green" icon={<CompressOutlined />} style={{ borderRadius: 10, fontWeight: 700 }}>
-                      ⚡ {metadata.compressionRatio}% GZIP
-                    </Tag>
-                  )}
+                <Title level={5} style={{ color: '#fff', margin: '0 0 12px', fontSize: 15 }}>
+                  <FileOutlined style={{ marginRight: 6, color: '#1677ff' }} /> File &amp; Stream Info
+                </Title>
+                <div style={{ color: '#fff', fontWeight: 600, fontSize: 13, wordBreak: 'break-all', marginBottom: 12 }}>
+                  {prepared.file.name}
                 </div>
-
                 <Row gutter={[12, 12]}>
+                  <Col span={12}>
+                    <Statistic title={label('Original')} value={formatBytes(prepared.file.size)} valueStyle={value} />
+                  </Col>
+                  <Col span={12}>
+                    <Statistic title={label('To transfer')} value={formatBytes(prepared.payload.length)} valueStyle={value} />
+                  </Col>
+                  <Col span={12}>
+                    <Statistic title={label('Frames needed')} value={symbols} valueStyle={value} />
+                  </Col>
+                  <Col span={12}>
+                    <Statistic title={label('Frames shown')} value={framesSent} valueStyle={value} />
+                  </Col>
                   <Col span={24}>
-                    <Text style={{ color: '#94a3b8', fontSize: 11 }}>File Name</Text>
-                    <div style={{ color: '#fff', fontWeight: 600, fontSize: 13, wordBreak: 'break-all' }}>
-                      {metadata?.name}
-                    </div>
-                  </Col>
-                  <Col span={12}>
                     <Statistic
-                      title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Original</span>}
-                      value={metadata ? formatBytes(metadata.originalSize) : '–'}
-                      valueStyle={{ color: '#fff', fontSize: 14, fontWeight: 700 }}
-                    />
-                  </Col>
-                  <Col span={12}>
-                    <Statistic
-                      title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Compressed</span>}
-                      value={metadata ? formatBytes(metadata.compressedSize) : '–'}
-                      valueStyle={{ color: '#10b981', fontSize: 14, fontWeight: 700 }}
-                    />
-                  </Col>
-                  <Col span={12}>
-                    <Statistic
-                      title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Chunks (N)</span>}
-                      value={metadata?.totalChunks ?? 0}
-                      prefix={<AppstoreOutlined style={{ color: '#06b6d4' }} />}
-                      valueStyle={{ color: '#fff', fontSize: 14, fontWeight: 700 }}
-                    />
-                  </Col>
-                  <Col span={12}>
-                    <Statistic
-                      title={<span style={{ color: '#94a3b8', fontSize: 11 }}>Cycle Time</span>}
-                      value={allFrames.length > 0 ? (allFrames.length / fps).toFixed(1) : '–'}
+                      title={label('Fastest possible time (no missed frames)')}
+                      value={(symbols / fps).toFixed(1)}
                       suffix="s"
-                      prefix={<ClockCircleOutlined style={{ color: '#10b981' }} />}
-                      valueStyle={{ color: '#10b981', fontSize: 14, fontWeight: 700 }}
+                      valueStyle={value}
                     />
                   </Col>
                 </Row>
               </Card>
 
-              {/* Transmission controls */}
               <Card className="glass-card">
                 <Title level={5} style={{ color: '#fff', marginTop: 0, marginBottom: 12, fontSize: 15 }}>
                   <SettingOutlined style={{ marginRight: 6, color: '#06b6d4' }} /> Controls
                 </Title>
 
-                {/* FPS */}
-                <div style={{ marginBottom: 16 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <Text style={{ color: '#94a3b8', fontSize: 13 }}>
-                      <ThunderboltOutlined style={{ marginRight: 4, color: '#06b6d4' }} /> Stream Speed
-                    </Text>
-                    <Tag color="cyan" style={{ fontWeight: 700, margin: 0 }}>{fps} FPS</Tag>
-                  </div>
-                  <Slider
-                    min={2} max={12} value={fps}
-                    onChange={(v) => setFps(v)}
-                    marks={{ 2: '2', 5: '5 ✓', 8: '8', 12: '12' }}
-                    id="fps-slider"
-                  />
-                  <Text style={{ color: '#475569', fontSize: 10 }}>
-                    Lower FPS = more camera frames per QR = higher decode rate
-                  </Text>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <Text style={{ color: '#94a3b8', fontSize: 13 }}>Stream speed</Text>
+                  <Tag color="cyan" style={{ fontWeight: 700, margin: 0 }}>{fps} FPS</Tag>
                 </div>
+                <Slider min={5} max={20} value={fps} onChange={setFps} marks={{ 5: '5', 12: '12', 20: '20' }} />
 
-                {/* Auto chunk size */}
-                <div style={{ borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: 12 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                    <Space size={4}>
-                      <ExpandOutlined style={{ color: '#1677ff' }} />
-                      <Text style={{ color: '#fff', fontWeight: 600, fontSize: 12 }}>Screen-Adaptive Chunks</Text>
-                      <Tooltip title="Adjusts chunk size based on QR display width. Smaller screen → smaller chunks → lower QR version → faster decode.">
-                        <InfoCircleOutlined style={{ color: '#64748b' }} />
-                      </Tooltip>
-                    </Space>
-                    <Switch checked={isAutoChunk} onChange={setIsAutoChunk} />
-                  </div>
-
-                  {isAutoChunk ? (
-                    <div style={{ background: 'rgba(22,119,255,0.08)', border: '1px solid rgba(22,119,255,0.2)', padding: '8px 12px', borderRadius: 8 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                        <span style={{ color: '#94a3b8' }}>Canvas {qrSize}px → QR v{qrVersion}</span>
-                        <Tag color="blue" style={{ margin: 0, fontWeight: 700 }}>{activeChunkSize} B/chunk</Tag>
-                      </div>
-                    </div>
-                  ) : (
-                    <div style={{ marginTop: 8 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 2 }}>
-                        <Text style={{ color: '#94a3b8', fontSize: 11 }}>Manual Chunk Size</Text>
-                        <Tag color="blue" style={{ margin: 0 }}>{manualChunk} B</Tag>
-                      </div>
-                      <Slider
-                        min={150} max={600} step={50}
-                        value={manualChunk}
-                        onChange={setManualChunk}
-                        marks={{ 150: '150', 300: '300', 600: '600' }}
-                      />
-                    </div>
-                  )}
-                </div>
+                <Text style={{ color: '#94a3b8', fontSize: 13, display: 'block', margin: '12px 0 6px' }}>
+                  Code density
+                </Text>
+                <Segmented
+                  block
+                  value={density}
+                  onChange={(v) => setDensity(v as Density)}
+                  options={[
+                    { label: 'Safe', value: 'safe' },
+                    { label: 'Fast', value: 'fast' },
+                    { label: 'Max', value: 'max' },
+                  ]}
+                />
+                <Text style={{ color: '#64748b', fontSize: 11, display: 'block', marginTop: 6 }}>
+                  {DENSITY_PRESETS[density]} bytes per frame. Changing density restarts the transfer.
+                  If the receiver struggles, try Safe or a lower speed.
+                </Text>
               </Card>
             </Space>
           </Col>

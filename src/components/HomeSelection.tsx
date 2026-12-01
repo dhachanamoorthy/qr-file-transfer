@@ -107,7 +107,7 @@ export const HomeSelection: React.FC<HomeSelectionProps> = ({ onSelectMode }) =>
                   Receive File
                 </Title>
                 <Paragraph style={{ color: '#94a3b8', fontSize: 14, marginBottom: 20 }}>
-                  Scan incoming QR streams using your camera. Monitor chunk reception in real-time on a dynamic, non-scrolling matrix grid.
+                  Scan incoming QR streams using your camera. Follow progress, speed and time left as the file arrives, then save the verified copy.
                 </Paragraph>
               </div>
 
