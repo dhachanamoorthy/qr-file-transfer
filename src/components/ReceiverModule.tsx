@@ -9,6 +9,7 @@ import {
 import { useQrScanner } from '../hooks/useQrScanner';
 import { acceptFrame, Session } from '../utils/receiver';
 import { ReceivedFile, unpackPayload } from '../utils/protocol';
+import { downloadFile } from '../utils/download';
 import { formatBytes } from '../utils/format';
 import { ChunkMatrix } from './ChunkMatrix';
 
@@ -114,17 +115,7 @@ export const ReceiverModule: React.FC = () => {
     start();
   };
 
-  const handleDownload = () => {
-    if (!file) return;
-    const url = URL.createObjectURL(new Blob([file.data as BlobPart], { type: file.type }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = file.name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 15_000);
-  };
+  const handleDownload = () => { if (file) downloadFile(file); };
 
   const isFinished = file !== null || failure !== null;
   const isVerifying = !isFinished && stats !== null && stats.received === stats.total;

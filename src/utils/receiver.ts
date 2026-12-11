@@ -1,5 +1,5 @@
 import { FountainDecoder } from './fountain.ts';
-import { decodeFrame } from './protocol.ts';
+import { decodeFrame, type Frame } from './protocol.ts';
 
 export interface Session {
   id: number;
@@ -14,8 +14,11 @@ export interface Session {
  */
 export function acceptFrame(session: Session | null, bytes: Uint8Array, now: number): Session | null {
   const frame = decodeFrame(bytes);
-  if (!frame) return session;
+  return frame ? acceptDecoded(session, frame, now) : session;
+}
 
+/** Same as acceptFrame for a frame that a transport has already decoded. */
+export function acceptDecoded(session: Session | null, frame: Frame, now: number): Session | null {
   const { sessionId, payloadLength, symbolSize, block, esi, symbol } = frame;
   if (
     !session ||

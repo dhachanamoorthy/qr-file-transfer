@@ -27,8 +27,8 @@ export const HomeSelection: React.FC<HomeSelectionProps> = ({ onSelectMode }) =>
           Visual Optical File Streaming
         </Title>
         <Paragraph style={{ color: '#94a3b8', fontSize: 16, maxWidth: 640, margin: '0 auto' }}>
-          Transfer files securely across physical air-gaps using high-speed animated QR streams.
-          No Wi-Fi, Bluetooth, cellular data, or cable connection required.
+          Transfer files securely across physical air-gaps using high-speed animated QR streams,
+          or as sound when no camera is available. No Wi-Fi, Bluetooth, cellular data, or cable connection required.
         </Paragraph>
       </div>
 

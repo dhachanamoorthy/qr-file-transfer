@@ -1,13 +1,14 @@
 import React, { useState } from 'react';
 import { ConfigProvider, theme } from 'antd';
-import { TransferMode } from './types/transfer';
+import { TransferMode, Transport } from './types/transfer';
 import { Header } from './components/Header';
 import { HomeSelection } from './components/HomeSelection';
-import { SenderModule } from './components/SenderModule';
-import { ReceiverModule } from './components/ReceiverModule';
+import { TransportSwitch } from './components/TransportSwitch';
 
 export const App: React.FC = () => {
   const [mode, setMode] = useState<TransferMode>('home');
+  // Shared by both roles, so the two devices are easy to keep on the same transport
+  const [transport, setTransport] = useState<Transport>('qr');
 
   return (
     <ConfigProvider
@@ -29,8 +30,9 @@ export const App: React.FC = () => {
         {/* Main Content Area */}
         <main style={{ flex: 1, paddingBottom: 40 }}>
           {mode === 'home' && <HomeSelection onSelectMode={(newMode) => setMode(newMode)} />}
-          {mode === 'send' && <SenderModule />}
-          {mode === 'receive' && <ReceiverModule />}
+          {(mode === 'send' || mode === 'receive') && (
+            <TransportSwitch role={mode} transport={transport} onChange={setTransport} />
+          )}
         </main>
 
         {/* Footer */}
@@ -41,7 +43,7 @@ export const App: React.FC = () => {
           color: '#64748b',
           fontSize: 13
         }}>
-          Air-Gap Visual Optical File Transfer Protocol • Client-Side Only (No Server / Network Uploads)
+          Air-Gap Optical &amp; Acoustic File Transfer Protocol • Client-Side Only (No Server / Network Uploads)
         </footer>
       </div>
     </ConfigProvider>
