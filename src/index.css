@@ -167,3 +167,11 @@ body {
 code, pre {
   font-family: 'JetBrains Mono', monospace;
 }
+
+/* Sound transfer: gentle pulse while broadcasting */
+@keyframes audio-pulse {
+  0%, 100% { transform: scale(1); opacity: 0.85; }
+  50% { transform: scale(1.12); opacity: 1; }
+}
+.audio-pulse { animation: audio-pulse 1.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .audio-pulse { animation: none; } }
